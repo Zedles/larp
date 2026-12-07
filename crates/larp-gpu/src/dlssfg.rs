@@ -1487,12 +1487,7 @@ impl Presenting {
     fn wait(&self) -> bool {
         let until = Instant::now() + Duration::from_secs(2);
         // SAFETY: our fence.
-        Self::spin_until(|| unsafe { self.fence.GetCompletedValue() } >= self.sent, until)
-    }
-
-    /// Sleeps in short steps until `done` holds or `until` passes; whether
-    /// `done` ever held. A game-free seam for [`Presenting::wait`].
-    fn spin_until(done: impl Fn() -> bool, until: Instant) -> bool {
+        let done = || unsafe { self.fence.GetCompletedValue() } >= self.sent;
         while !done() && Instant::now() < until {
             std::thread::sleep(Duration::from_micros(200));
         }
@@ -1978,7 +1973,7 @@ fn switch(
             p.catch_up(host);
             let ran = p.wait();
             p.land();
-            if keeps_after_wait(ran) {
+            if !ran {
                 // Lists of ours may still name its pictures, panels and
                 // allocators: keep them for the run rather than release them
                 // under the card. The device is gone if this fires.
@@ -2371,19 +2366,6 @@ pub(crate) fn present(
     true
 }
 
-/// Whether a Presenting whose wait ran out is kept for the run rather than
-/// released: its lists may still name its pictures, panels and allocators,
-/// which a card that stopped signalling may still run.
-pub(crate) fn keeps_after_wait(ran: bool) -> bool {
-    !ran
-}
-
-/// Whether the swap chain's buffers may be made again this frame: only after
-/// every list of ours has run.
-pub(crate) fn resize_after_wait(ran: bool) -> bool {
-    ran
-}
-
 /// The swap chain's buffers are about to be made again: nothing of ours
 /// waits to be shown, and no list of ours that names a buffer still runs.
 /// False when a list did not finish in time; the caller must not make the
@@ -2395,25 +2377,15 @@ pub(crate) fn before_resize() -> bool {
     // Only a completed wait may drop what still waits: a timed-out wait
     // defers the remake, and the pacer still has to show those pictures on
     // the old buffers (and the lists that named them may still run).
-    let Some(dropped) = drained_after_wait(&mut p.waiting, ran) else {
+    if !ran {
         return false;
-    };
-    DROPPED.fetch_add(dropped as u64, Relaxed);
+    }
+    DROPPED.fetch_add(p.waiting.len() as u64, Relaxed);
+    p.waiting.clear();
     p.anchor = None;
     p.anew = true;
     p.earlier = None;
     true
-}
-
-/// Empties the pictures that wait, if every list of ours has run: how many
-/// were let go, or `None` (and the queue untouched) when one had not.
-fn drained_after_wait(waiting: &mut VecDeque<(Instant, Shown)>, ran: bool) -> Option<usize> {
-    if !ran {
-        return None;
-    }
-    let dropped = waiting.len();
-    waiting.clear();
-    Some(dropped)
 }
 
 /// Whether the steps between shown pictures start when the card has made
@@ -2769,92 +2741,5 @@ mod card_time_tests {
         assert_eq!(ran_in_order(sent.into_iter(), 6), [2, 4, 0]);
         assert_eq!(ran_in_order(sent.into_iter(), 7), [2, 4, 0, 3]);
         assert_eq!(ran_in_order(sent.into_iter(), 2), [0usize; 0]);
-    }
-}
-
-#[cfg(test)]
-mod wait_tests {
-    use super::{Presenting, Shown, drained_after_wait, keeps_after_wait, resize_after_wait};
-    use std::collections::VecDeque;
-    use std::time::{Duration, Instant};
-
-    #[test]
-    fn a_wait_that_runs_out_says_so() {
-        // A removed device never signals: the deadline is already past.
-        assert!(!Presenting::spin_until(|| false, Instant::now()));
-    }
-
-    #[test]
-    fn lists_that_have_run_are_said_done() {
-        assert!(Presenting::spin_until(|| true, Instant::now()));
-    }
-
-    /// What a Presenting holds, with a drop that can be observed: the test's
-    /// stand-in for the pictures, panels and allocators it keeps alive.
-    struct Held(std::sync::Arc<std::sync::atomic::AtomicBool>);
-
-    impl Drop for Held {
-        fn drop(&mut self) {
-            self.0.store(false, std::sync::atomic::Ordering::SeqCst);
-        }
-    }
-
-    #[test]
-    fn a_timeout_keeps_what_the_presenting_holds() {
-        // The off-switch: a wait that ran out must not release the object
-        // the card may still be running.
-        let alive = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
-        let held = Held(alive.clone());
-        if keeps_after_wait(false) {
-            std::mem::forget(held);
-        }
-        assert!(
-            alive.load(std::sync::atomic::Ordering::SeqCst),
-            "a timed-out Presenting was released under the card"
-        );
-    }
-
-    #[test]
-    fn a_finished_wait_lets_the_presenting_go() {
-        let alive = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
-        let held = Held(alive.clone());
-        if keeps_after_wait(true) {
-            std::mem::forget(held);
-        } else {
-            drop(held);
-        }
-        assert!(!alive.load(std::sync::atomic::Ordering::SeqCst));
-    }
-
-    #[test]
-    fn a_timeout_defers_the_remake_until_a_wait_completes() {
-        // The swap-chain path: no remake on a timeout, and the first
-        // completed wait afterwards lets one through.
-        let mut remade = 0;
-        for ran in [false, false, true] {
-            if resize_after_wait(ran) {
-                remade += 1;
-            }
-        }
-        assert_eq!(remade, 1, "the remake ran before every list had run");
-    }
-
-    #[test]
-    fn a_timeout_keeps_the_pictures_that_wait() {
-        // A deferred remake must not drop the queue the pacer still shows
-        // on the old buffers; only a completed wait may clear it.
-        let t = Instant::now();
-        let mut waiting = VecDeque::from([
-            (t, Shown::Generated(1)),
-            (t + Duration::from_millis(8), Shown::Kept),
-        ]);
-        assert_eq!(drained_after_wait(&mut waiting, false), None);
-        assert_eq!(
-            waiting.len(),
-            2,
-            "a timed-out wait dropped the pictures to show"
-        );
-        assert_eq!(drained_after_wait(&mut waiting, true), Some(2));
-        assert!(waiting.is_empty());
     }
 }

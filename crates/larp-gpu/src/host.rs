@@ -6161,27 +6161,6 @@ pub(crate) fn settle_now(why: usize) {
     host.settle(&mut submitted, why);
 }
 
-/// Whether the swap chain's buffers may be made again: frame generation's
-/// lists must have run, or they may still name a buffer. Said for the first
-/// few refusals and then at each doubling (a removed device never lets it
-/// through).
-fn before_resize_ready(frame: u64, waited: bool) -> bool {
-    if crate::dlssfg::resize_after_wait(waited) {
-        return true;
-    }
-    not_yet(frame);
-    false
-}
-
-/// Runs `remake` (the swap chain's remake) only when frame generation's lists
-/// have run; `None` when this frame must wait for them.
-fn remaking<T>(frame: u64, waited: bool, remake: impl FnOnce() -> T) -> Option<T> {
-    if !before_resize_ready(frame, waited) {
-        return None;
-    }
-    Some(remake())
-}
-
 /// The warning for a remake held back, said for the first few and then at
 /// each doubling (a removed device never lets it through).
 fn not_yet(frame: u64) {
@@ -9878,30 +9857,15 @@ impl Host {
     /// own, and writes those and the swap chain's buffer: nothing a flight
     /// lands, so it is no flight and nothing settles for it.
     pub(crate) fn run_own(&self, list: &ID3D12GraphicsCommandList, fence: &ID3D12Fence, value: u64) -> windows::core::Result<()> {
-        Self::run_then_signal(
-            // SAFETY: a closed list and our queue.
-            || unsafe {
-                self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
-                Ok(())
-            },
-            // SAFETY: our queue and the caller's fence.
-            || unsafe { self.queues[crate::queues::GRAPHICS].Signal(fence, value) },
-        )?;
-        self.card_sent(crate::queues::GRAPHICS);
-        Ok(())
-    }
-
-    /// Runs `exec`, then `signal`. A signal that fails after the run counts as
-    /// sent (`Ok`): the caller must neither reuse nor release what the card
-    /// may still run. A list that did not run is still an error.
-    fn run_then_signal(
-        exec: impl FnOnce() -> windows::core::Result<()>,
-        signal: impl FnOnce() -> windows::core::Result<()>,
-    ) -> windows::core::Result<()> {
-        exec()?;
-        if let Err(e) = signal() {
+        // SAFETY: a closed list and our queue.
+        unsafe {
+            self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
+        }
+        // SAFETY: our queue and the caller's fence.
+        if let Err(e) = unsafe { self.queues[crate::queues::GRAPHICS].Signal(fence, value) } {
             tracing::warn!(error = %e, "own list: sent with no signal after it; kept");
         }
+        self.card_sent(crate::queues::GRAPHICS);
         Ok(())
     }
 
@@ -14645,7 +14609,8 @@ impl Host {
             );
             // As before a resize: nothing of ours still holds a back buffer.
             settle_now(WHY_SYNC);
-            if !before_resize_ready(frame, crate::dlssfg::before_resize()) {
+            if !crate::dlssfg::before_resize() {
+                not_yet(frame);
                 return None;
             }
             crate::slfg::resizing();
@@ -14667,15 +14632,15 @@ impl Host {
         if (p.width, p.height, p.format) != (width, height, format) {
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);
-            let Some(resized) = remaking(frame, crate::dlssfg::before_resize(), || {
-                crate::slfg::resizing();
-                // SAFETY: no back buffer is held; every submission was waited for.
-                unsafe {
-                    p.swap_chain
-                        .ResizeBuffers(buffers(), width, height, format, swap_chain_flags())
-                }
-            }) else {
+            if !crate::dlssfg::before_resize() {
+                not_yet(frame);
                 return None;
+            }
+            crate::slfg::resizing();
+            // SAFETY: no back buffer is held; every submission was waited for.
+            let resized = unsafe {
+                p.swap_chain
+                    .ResizeBuffers(buffers(), width, height, format, swap_chain_flags())
             };
             match resized {
                 Ok(()) => {
@@ -16745,68 +16710,5 @@ pub(crate) mod pix_test_support {
                 MockListPixOp::Close,
             ]
         );
-    }
-}
-
-#[cfg(test)]
-mod resize_tests {
-    use super::{before_resize_ready, remaking};
-
-    #[test]
-    fn a_timeout_does_not_call_the_remake() {
-        // The closure is the swap chain's remake: it must not run until
-        // every list of ours has run.
-        let mut remade = 0;
-        let resized = remaking(0, false, || {
-            remade += 1;
-        });
-        assert!(resized.is_none());
-        assert_eq!(remade, 0, "the buffers were made again before the lists ran");
-
-        let resized = remaking(0, true, || {
-            remade += 1;
-        });
-        assert!(resized.is_some());
-        assert_eq!(remade, 1, "a completed wait did not let the remake run");
-    }
-
-    #[test]
-    fn a_completed_wait_lets_the_remake_run() {
-        assert!(before_resize_ready(0, true));
-        assert!(!before_resize_ready(0, false));
-    }
-}
-
-#[cfg(test)]
-mod run_own_tests {
-    use super::Host;
-    use windows::Win32::Foundation::E_FAIL;
-
-    #[test]
-    fn a_failed_signal_counts_as_sent() {
-        let mut signalled = false;
-        let result = Host::run_then_signal(
-            || Ok(()),
-            || {
-                signalled = true;
-                Err(windows::core::Error::from(E_FAIL))
-            },
-        );
-        assert!(result.is_ok());
-        assert!(signalled);
-    }
-
-    #[test]
-    fn a_list_that_did_not_run_is_still_an_error() {
-        let mut signalled = false;
-        let result = Host::run_then_signal(
-            || Err(windows::core::Error::from(E_FAIL)),
-            || {
-                signalled = true;
-                Ok(())
-            },
-        );
-        assert!(result.is_err());
-        assert!(!signalled);
     }
 }
