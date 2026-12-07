@@ -2391,12 +2391,29 @@ pub(crate) fn resize_after_wait(ran: bool) -> bool {
 pub(crate) fn before_resize() -> bool {
     let mut presenting = held(&PRESENTING);
     let Some(p) = presenting.as_mut() else { return true };
-    DROPPED.fetch_add(p.waiting.len() as u64, Relaxed);
-    p.waiting.clear();
+    let ran = p.wait();
+    // Only a completed wait may drop what still waits: a timed-out wait
+    // defers the remake, and the pacer still has to show those pictures on
+    // the old buffers (and the lists that named them may still run).
+    let Some(dropped) = drained_after_wait(&mut p.waiting, ran) else {
+        return false;
+    };
+    DROPPED.fetch_add(dropped as u64, Relaxed);
     p.anchor = None;
     p.anew = true;
     p.earlier = None;
-    resize_after_wait(p.wait())
+    true
+}
+
+/// Empties the pictures that wait, if every list of ours has run: how many
+/// were let go, or `None` (and the queue untouched) when one had not.
+fn drained_after_wait(waiting: &mut VecDeque<(Instant, Shown)>, ran: bool) -> Option<usize> {
+    if !ran {
+        return None;
+    }
+    let dropped = waiting.len();
+    waiting.clear();
+    Some(dropped)
 }
 
 /// Whether the steps between shown pictures start when the card has made
@@ -2757,8 +2774,9 @@ mod card_time_tests {
 
 #[cfg(test)]
 mod wait_tests {
-    use super::{keeps_after_wait, resize_after_wait, Presenting};
-    use std::time::Instant;
+    use super::{Presenting, Shown, drained_after_wait, keeps_after_wait, resize_after_wait};
+    use std::collections::VecDeque;
+    use std::time::{Duration, Instant};
 
     #[test]
     fn a_wait_that_runs_out_says_so() {
@@ -2819,5 +2837,24 @@ mod wait_tests {
             }
         }
         assert_eq!(remade, 1, "the remake ran before every list had run");
+    }
+
+    #[test]
+    fn a_timeout_keeps_the_pictures_that_wait() {
+        // A deferred remake must not drop the queue the pacer still shows
+        // on the old buffers; only a completed wait may clear it.
+        let t = Instant::now();
+        let mut waiting = VecDeque::from([
+            (t, Shown::Generated(1)),
+            (t + Duration::from_millis(8), Shown::Kept),
+        ]);
+        assert_eq!(drained_after_wait(&mut waiting, false), None);
+        assert_eq!(
+            waiting.len(),
+            2,
+            "a timed-out wait dropped the pictures to show"
+        );
+        assert_eq!(drained_after_wait(&mut waiting, true), Some(2));
+        assert!(waiting.is_empty());
     }
 }
