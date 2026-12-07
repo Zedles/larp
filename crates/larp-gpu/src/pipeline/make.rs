@@ -666,7 +666,16 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
             }
             BudgetedWait::DefaultPath => {
                 if waits_for_all() {
-                    wait_for(p, frame);
+                    // Keep synchronous waits for every compute and skin-bake
+                    // pipeline (`lasting()`) and during initial world load
+                    // (< 120 gameplay frames) so one-shot setup passes never
+                    // drop. Once the world is loaded, non-lasting graphics
+                    // pipelines build asynchronously on the background workers
+                    // so driving/exploring never stalls for seconds.
+                    let async_ok = !p.lasting() && world_loaded();
+                    if !async_ok {
+                        wait_for(p, frame);
+                    }
                 } else {
                     wait(p, frame);
                     if p.made.get().is_none() && p.lasting() && p.asked.load(Ordering::Relaxed) == frame {
@@ -749,6 +758,58 @@ fn pipeline_wait_budget() -> Option<Duration> {
         }
         budget
     })
+}
+
+/// Gameplay frames (>= 500 draws) rendered in the current world. Once a world
+/// has finished loading (120 gameplay frames), non-lasting graphics pipelines
+/// build asynchronously on background workers. Returning to a menu/loading
+/// screen (3 consecutive <500-draw windows) resets the counter so a newly
+/// loaded world/mission gets synchronous first-frame waits again.
+static GAMEPLAY_FRAMES: AtomicU64 = AtomicU64::new(0);
+static NON_GAMEPLAY_WINDOWS: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn note_gameplay_frames(frames: u64) {
+    NON_GAMEPLAY_WINDOWS.store(0, Ordering::Relaxed);
+    GAMEPLAY_FRAMES.fetch_add(frames, Ordering::Relaxed);
+}
+
+pub(crate) fn note_non_gameplay_window() {
+    if NON_GAMEPLAY_WINDOWS.fetch_add(1, Ordering::Relaxed) + 1 >= 3 {
+        GAMEPLAY_FRAMES.store(0, Ordering::Relaxed);
+    }
+}
+
+pub(crate) fn world_loaded() -> bool {
+    GAMEPLAY_FRAMES.load(Ordering::Relaxed) >= 120
+}
+
+#[cfg(test)]
+mod world_load_tests {
+    use super::{GAMEPLAY_FRAMES, NON_GAMEPLAY_WINDOWS, note_gameplay_frames, note_non_gameplay_window, world_loaded};
+    use std::sync::atomic::Ordering;
+
+    #[test]
+    fn world_loaded_resets_across_menu_and_world_reload() {
+        GAMEPLAY_FRAMES.store(0, Ordering::Relaxed);
+        NON_GAMEPLAY_WINDOWS.store(0, Ordering::Relaxed);
+
+        assert!(!world_loaded());
+        note_gameplay_frames(119);
+        assert!(!world_loaded());
+        note_gameplay_frames(1);
+        assert!(world_loaded());
+
+        note_non_gameplay_window();
+        note_non_gameplay_window();
+        assert!(world_loaded());
+        note_non_gameplay_window();
+        assert!(!world_loaded());
+
+        note_gameplay_frames(60);
+        assert!(!world_loaded());
+        note_gameplay_frames(60);
+        assert!(world_loaded());
+    }
 }
 
 /// Whether a draw or dispatch whose pipeline is being made waits for it,
