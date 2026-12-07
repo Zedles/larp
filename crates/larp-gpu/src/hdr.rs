@@ -131,13 +131,46 @@ pub fn paper_white_asked() -> Option<f32> {
     }
 }
 
+fn output_name(desc: &DXGI_OUTPUT_DESC1) -> String {
+    let end = desc
+        .DeviceName
+        .iter()
+        .position(|c| *c == 0)
+        .unwrap_or(desc.DeviceName.len());
+    String::from_utf16_lossy(&desc.DeviceName[..end])
+}
+
+/// Host output HDR should follow. Adapter 0 is the integrated GPU on a
+/// Ryzen desktop, so the first output is often the 400-nit panel and the
+/// dedicated card's display is never read.
 fn output_desc() -> Option<DXGI_OUTPUT_DESC1> {
     unsafe {
         let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
-        let adapter = factory.EnumAdapters1(0).ok()?;
-        let output = adapter.EnumOutputs(0).ok()?;
-        let output6: IDXGIOutput6 = output.cast().ok()?;
-        output6.GetDesc1().ok()
+        let pq = DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+        let mut best: Option<DXGI_OUTPUT_DESC1> = None;
+        let mut adapter_index = 0u32;
+        while let Ok(adapter) = factory.EnumAdapters1(adapter_index) {
+            let mut output_index = 0u32;
+            while let Ok(output) = adapter.EnumOutputs(output_index) {
+                if let Ok(desc) = output.cast::<IDXGIOutput6>().and_then(|o| o.GetDesc1()) {
+                    let hdr = desc.ColorSpace == pq;
+                    let replace = match &best {
+                        None => true,
+                        Some(cur) => {
+                            let cur_hdr = cur.ColorSpace == pq;
+                            (hdr && !cur_hdr)
+                                || (hdr == cur_hdr && desc.MaxLuminance > cur.MaxLuminance)
+                        }
+                    };
+                    if replace {
+                        best = Some(desc);
+                    }
+                }
+                output_index += 1;
+            }
+            adapter_index += 1;
+        }
+        best
     }
 }
 
@@ -154,6 +187,7 @@ pub fn display_info() -> Option<[f32; 3]> {
             return None;
         };
         tracing::info!(
+            device = %output_name(&d),
             color_space = d.ColorSpace.0,
             min_nits = d.MinLuminance,
             max_nits = d.MaxLuminance,
