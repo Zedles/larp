@@ -5,7 +5,7 @@
 //! Ported from Darner (`host/hdr.rs`, GPL-3.0-or-later).
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
@@ -19,13 +19,43 @@ use windows::core::Interface;
 
 static HDR_ACTIVE: AtomicBool = AtomicBool::new(false);
 
-/// Whether HDR10 output was opted in via `LARP_HDR=1`.
+/// What the menu asked for: 0 nothing yet, 1 off, 2 on. The environment is
+/// read once when nothing asked (`LARP_HDR`), then the menu's choice has the
+/// last word.
+static HDR_ASKED: AtomicU8 = AtomicU8::new(0);
+
+/// Whether HDR10 output was opted in via `LARP_HDR=1` or the menu's HDR10
+/// entry.
 pub fn hdr_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var("LARP_HDR").is_ok_and(|v| asked_on(&v))
-            || std::env::var("DARNER_HDR").is_ok_and(|v| asked_on(&v))
-    })
+    match HDR_ASKED.load(Ordering::Relaxed) {
+        2 => true,
+        1 => false,
+        _ => {
+            static ON: OnceLock<bool> = OnceLock::new();
+            let on = *ON.get_or_init(|| {
+                std::env::var("LARP_HDR").is_ok_and(|v| asked_on(&v))
+                    || std::env::var("DARNER_HDR").is_ok_and(|v| asked_on(&v))
+            });
+            HDR_ASKED.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+            on
+        }
+    }
+}
+
+/// The menu's HDR10 entry (`Target::HdrOutput`): on or off for the next
+/// start; the swap chain's colour space and metadata are chosen when it is
+/// made.
+pub fn ask_hdr(on: bool) {
+    HDR_ASKED.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+}
+
+/// Whether the menu asked for HDR10; `None` when nothing did.
+pub fn hdr_asked() -> Option<bool> {
+    match HDR_ASKED.load(Ordering::Relaxed) {
+        2 => Some(true),
+        1 => Some(false),
+        _ => None,
+    }
 }
 
 /// Whether a `LARP_HDR` value asks for HDR10: `1`, the spaces around it
@@ -56,19 +86,48 @@ pub fn hdr_active() -> bool {
     HDR_ACTIVE.load(Ordering::Relaxed)
 }
 
-/// SDR UI paper white brightness in nits on an HDR10 output (`LARP_HDR_PAPER_WHITE`, 80..=1000, default 203
-/// as BT.2408 writes it; Broadside's `VICTORY_HDR_WHITE` uses the same default and range).
+/// The paper white in nits, as bits; 0 means "nothing set yet".
+static PAPER_WHITE: AtomicU32 = AtomicU32::new(0);
+
+fn asked_paper_white() -> f32 {
+    std::env::var("LARP_HDR_PAPER_WHITE")
+        .or_else(|_| std::env::var("DARNER_HDR_PAPER_WHITE"))
+        .ok()
+        .and_then(|s| s.trim().parse::<f32>().ok())
+        .filter(|v| v.is_finite())
+        .unwrap_or(203.0)
+        .clamp(80.0, 1000.0)
+}
+
+/// SDR UI paper white brightness in nits on an HDR10 output
+/// (`LARP_HDR_PAPER_WHITE`, 80..=1000, default 203 as BT.2408 writes it;
+/// Broadside's `VICTORY_HDR_WHITE` uses the same default and range). The
+/// F10 menu sets it live through [`ask_paper_white`].
 pub fn paper_white() -> f32 {
-    static NITS: OnceLock<f32> = OnceLock::new();
-    *NITS.get_or_init(|| {
-        std::env::var("LARP_HDR_PAPER_WHITE")
-            .or_else(|_| std::env::var("DARNER_HDR_PAPER_WHITE"))
-            .ok()
-            .and_then(|s| s.trim().parse::<f32>().ok())
-            .filter(|v| v.is_finite())
-            .unwrap_or(203.0)
-            .clamp(80.0, 1000.0)
-    })
+    let bits = PAPER_WHITE.load(Ordering::Relaxed);
+    if bits == 0 {
+        let nits = asked_paper_white();
+        PAPER_WHITE.store(nits.to_bits(), Ordering::Relaxed);
+        nits
+    } else {
+        f32::from_bits(bits)
+    }
+}
+
+/// The menu's paper-white entry (`Target::HdrPaperWhite`): live, the plane
+/// compositor reads it every present.
+pub fn ask_paper_white(nits: f32) {
+    if nits.is_finite() {
+        PAPER_WHITE.store(nits.clamp(80.0, 1000.0).to_bits(), Ordering::Relaxed);
+    }
+}
+
+/// Whether the menu set a paper white; `None` when nothing did.
+pub fn paper_white_asked() -> Option<f32> {
+    match PAPER_WHITE.load(Ordering::Relaxed) {
+        0 => None,
+        bits => Some(f32::from_bits(bits)),
+    }
 }
 
 fn output_desc() -> Option<DXGI_OUTPUT_DESC1> {

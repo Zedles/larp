@@ -41,6 +41,13 @@ pub enum Target {
     Sharpening,
     /// Live exposure brightness offset in EV (`larp_gpu::planes`): -2.0 to +2.0.
     Exposure,
+    /// HDR10 output (`larp_gpu::hdr`): 0 off, 1 on. The swap chain's colour
+    /// space and metadata are chosen when it is made, so a change is for the
+    /// next start.
+    HdrOutput,
+    /// SDR paper white on an HDR10 output, in nits (`larp_gpu::hdr`): live,
+    /// the plane compositor reads it every present.
+    HdrPaperWhite,
     HudPlacement,
     HudScale,
     /// The pictures frame generation makes to each of the title's frames
@@ -77,6 +84,8 @@ impl Target {
             Target::UpscalerScale => Some("performance"),
             Target::Sharpening => Some("off"),
             Target::Exposure => Some("0.0 EV"),
+            Target::HdrOutput => Some("off"),
+            Target::HdrPaperWhite => Some("203 nits"),
             Target::HudPlacement => Some("centered"),
             Target::HudScale => Some("100%"),
             Target::Reflex => Some("on"),
@@ -101,6 +110,8 @@ impl Target {
             | Target::HudPlacement
             | Target::HudScale
             | Target::Exposure
+            | Target::HdrOutput
+            | Target::HdrPaperWhite
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
@@ -399,6 +410,38 @@ pub const SETTINGS: &[Setting] = &[
         ],
         when: When::Now,
         env: Some("LARP_EXPOSURE"),
+    },
+    Setting {
+        key: "hdr",
+        page: Page::Picture,
+        label: "HDR10 output",
+        about: "HDR10 presentation: the swap chain in G2084/P2020 with Rec.2020 primaries, the D65 white point and the display's measured mastering range. Needs Windows HDR on for the display. Takes effect at the next start.",
+        target: Target::HdrOutput,
+        choices: &[c("off", 0.0), c("on", 1.0)],
+        when: When::Start("the swap chain's colour space and HDR10 metadata are chosen when it is made"),
+        env: Some("LARP_HDR"),
+    },
+    Setting {
+        key: "hdr_paper_white",
+        page: Page::Picture,
+        label: "HDR paper white (nits)",
+        about: "Brightness the SDR interface sits at on an HDR10 output. 203 nits is BT.2408's reference; lower it if menus look too bright, raise it if they look dim. Works immediately without restarting.",
+        target: Target::HdrPaperWhite,
+        choices: &[
+            c("80", 80.0),
+            c("100", 100.0),
+            c("120", 120.0),
+            c("150", 150.0),
+            c("203", 203.0),
+            c("240", 240.0),
+            c("300", 300.0),
+            c("400", 400.0),
+            c("500", 500.0),
+            c("700", 700.0),
+            c("1000", 1000.0),
+        ],
+        when: When::Now,
+        env: Some("LARP_HDR_PAPER_WHITE"),
     },
     Setting {
         key: "frame_generation",
