@@ -439,7 +439,7 @@ struct Lower<'a> {
     packed_word_memo: std::cell::RefCell<HashMap<(usize, usize), Option<[Value; 4]>>>,
     /// Lazily cached resource descriptors whose instruction performs a regular
     /// float image access: `(site, leaf_load_infos)`.
-    float_image_uses: std::cell::OnceCell<Vec<((usize, usize), Vec<Option<(usize, Option<u32>)>>)>>,
+    float_image_uses: std::cell::OnceCell<Vec<((usize, usize), bool, Vec<Option<(usize, Option<u32>)>>)>>,
     /// Set by [`Self::split_join`] when at least one widenable descriptor join was recorded via
     /// [`need`]; checked after lowering all blocks (before `self.s.finish()`) so every split-join
     /// site in the program is collected in a single pass.
@@ -6726,15 +6726,19 @@ impl<'a> Lower<'a> {
     /// Whether the image descriptor `src` also has any regular float image
     /// access elsewhere in the program, ruling out an `R32_UINT` packed-word view.
     fn has_other_float_image_use(&self, src: &Source, current: (usize, usize)) -> bool {
-        let leaf_may_alias = |a: Option<(usize, Option<u32>)>, b: Option<(usize, Option<u32>)>| match (a, b) {
-            (Some((pa, Some(oa))), Some((pb, Some(ob)))) => pa == pb && oa == ob,
-            (Some((pa, _)), Some((pb, _))) => pa == pb,
+        let leaf_may_alias = |a: Option<(usize, Option<u32>)>, b: Option<(usize, Option<u32>)>, is_uav: bool| match (a, b) {
+            // Distinct root descriptor-table parameters can still bind the same
+            // underlying UAV, so cross-parameter float UAV accesses conservatively
+            // alias. By contrast, an SRV-only float access (image_sample,
+            // image_gather, or SRV image_load) on another root parameter uses a
+            // separate SRV view (e.g. R9G9B9E5 SRV paired with an R32_UINT UAV)
+            // and only conflicts when it shares the same descriptor slot.
+            (Some((pa, Some(oa))), Some((pb, Some(ob)))) if pa == pb => oa == ob,
+            (Some((pa, _)), Some((pb, _))) if pa == pb => true,
+            (Some(_), Some(_)) => is_uav,
             _ => true,
         };
         let src_leaves = src.leaves();
-        if src_leaves.is_empty() {
-            return false;
-        }
         let float_uses = self.float_image_uses.get_or_init(|| {
             let mut out = Vec::new();
             for d in &self.x.res.descriptors {
@@ -6742,53 +6746,52 @@ impl<'a> Lower<'a> {
                     continue;
                 }
                 let i = &self.x.p.blocks[d.site.0].insts[d.site.1];
-                let is_float = match &i.fields {
+                let (is_float, is_uav) = match &i.fields {
                     Fields::Image { data, dmask, d16, .. } => {
                         let name = i.name();
                         if name.starts_with("image_sample") || name.starts_with("image_gather") {
-                            true
+                            (true, false)
                         } else if name.starts_with("image_load") {
-                            *d16 || !self.image_load_read_as_int(i)
+                            let uav = self.used_kind(&d.source).is_some_and(|u| u.kind == ResourceType::Uav);
+                            (*d16 || !self.image_load_read_as_int(i), uav)
                         } else if name.starts_with("image_store") {
-                            if *d16 || *dmask != 0xF {
+                            let float_store = if *d16 || *dmask != 0xF {
                                 true
                             } else if let Operand::Vector { reg, .. } = *data {
                                 self.packed_word_channels(d.site, i, reg).is_none()
                             } else {
                                 true
-                            }
+                            };
+                            (float_store, true)
                         } else {
-                            *d16
+                            let uav = self.used_kind(&d.source).is_some_and(|u| u.kind == ResourceType::Uav);
+                            (*d16, uav)
                         }
                     }
-                    _ => false,
+                    _ => (false, false),
                 };
                 if !is_float {
                     continue;
                 }
-                let d_leaves = d.source.leaves();
-                if !d_leaves.is_empty() {
-                    let infos = d_leaves
-                        .into_iter()
-                        .map(|leaf| self.descriptor_leaf_info(leaf))
-                        .collect();
-                    out.push((d.site, infos));
-                }
+                let infos: Vec<_> = d
+                    .source
+                    .leaves()
+                    .into_iter()
+                    .map(|leaf| self.descriptor_leaf_info(leaf))
+                    .collect();
+                out.push((d.site, is_uav, infos));
             }
             out
         });
-        if float_uses.is_empty() {
-            return false;
-        }
         let src_infos: Vec<_> = src_leaves
             .into_iter()
             .map(|leaf| self.descriptor_leaf_info(leaf))
             .collect();
-        float_uses.iter().any(|(site, d_infos)| {
+        float_uses.iter().any(|(site, is_uav, d_infos)| {
             *site != current
                 && src_infos
                     .iter()
-                    .any(|&a| d_infos.iter().any(|&b| leaf_may_alias(a, b)))
+                    .any(|&a| d_infos.iter().any(|&b| leaf_may_alias(a, b, *is_uav)))
         })
     }
 
@@ -16050,5 +16053,145 @@ mod int_image_load_tests {
         let vetoed = dxil_names(&emit_multi_image_store_cs(64, true));
         assert!(vetoed.iter().any(|n| n == "dx.op.textureStore.f32"), "{vetoed:?}");
         assert!(!vetoed.iter().any(|n| n == "dx.op.textureStore.i32"), "{vetoed:?}");
+    }
+
+    /// Two distinct root descriptor-table parameters:
+    /// - `param 1` (user_data 4): packed-word `image_store` (UAV)
+    /// - `param 2` (user_data 6): either a regular float `image_store` (UAV,
+    ///   which may alias the same UAV across root parameters and must veto
+    ///   `textureStore.i32`) or a float `image_load` (SRV, a separate read-only
+    ///   view that must not falsely veto `textureStore.i32`).
+    fn emit_two_param_image_cs(second_is_float_uav_store: bool) -> Vec<u8> {
+        let mut words = vec![s_mov_b32(5, 0x80), s_mov_b32(7, 0x80)];
+        words.extend_from_slice(&s_load_dwordx8(16, 4)); // param 1 -> s[16:23]
+        words.extend_from_slice(&s_load_dwordx8(24, 6)); // param 2 -> s[24:31]
+        for i in 0..4u8 {
+            words.push(vop1(0x001, i + 1, i as u16));
+        }
+        // Packed-word image_store on param 1 (s[16:23]).
+        let store_p1_w0 = (0x3cu32 << 26) | (1u32 << 3) | (0xfu32 << 8) | (0x08u32 << 18);
+        let store_p1_w1 = (1u32) | (4u32 << 8) | ((16u32 >> 2) << 16);
+        words.push(vop2(0x1c, 4, 2, 256 + 1)); // v_or_b32 v4, v1, v2
+        words.push(vop1(0x001, 5, 256 + 4));
+        words.push(vop1(0x001, 6, 256 + 4));
+        words.push(vop1(0x001, 7, 256 + 4));
+        words.push(store_p1_w0);
+        words.push(store_p1_w1);
+
+        if second_is_float_uav_store {
+            // Regular float image_store on param 2 (s[24:31]).
+            let store_p2_w0 = (0x3cu32 << 26) | (1u32 << 3) | (0xfu32 << 8) | (0x08u32 << 18);
+            let store_p2_w1 = (1u32) | (4u32 << 8) | ((24u32 >> 2) << 16);
+            words.push(vop2(0x03, 4, 2, 256 + 1)); // v_add_f32 v4, v1, v2
+            words.push(vop1(0x001, 5, 256 + 4));
+            words.push(vop1(0x001, 6, 256 + 4));
+            words.push(vop1(0x001, 7, 256 + 4));
+            words.push(store_p2_w0);
+            words.push(store_p2_w1);
+        } else {
+            // Float SRV image_load (MIMG op 0x00) on param 2 (s[24:31]), consumed as float.
+            let load_p2_w0 = (0x3cu32 << 26) | (1u32 << 3) | (0xfu32 << 8);
+            let load_p2_w1 = (1u32) | (8u32 << 8) | ((24u32 >> 2) << 16);
+            words.push(load_p2_w0);
+            words.push(load_p2_w1);
+            words.push(vop2(0x03, 8, 8, 256 + 9)); // v_add_f32 v8, v9, v8 (float use)
+        }
+        words.push(S_ENDPGM);
+
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 12,
+            layout: vec![
+                RootParam {
+                    root: RootType::Constants,
+                    table_offset_dwords: 0,
+                    sgprs: 4,
+                    base_register: 0,
+                    user_data: 0,
+                    slot: 0,
+                },
+                RootParam {
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 4,
+                    slot: 1,
+                },
+                RootParam {
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 6,
+                    slot: 2,
+                },
+            ],
+            used: vec![
+                UsedResource {
+                    kind: ResourceType::Uav,
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    lower_bound: 0,
+                    stride: 0,
+                    dwords: 8,
+                    user_data: 4,
+                    slot: 1,
+                },
+                UsedResource {
+                    kind: if second_is_float_uav_store {
+                        ResourceType::Uav
+                    } else {
+                        ResourceType::Srv
+                    },
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    lower_bound: 0,
+                    stride: 0,
+                    dwords: 8,
+                    user_data: 6,
+                    slot: 2,
+                },
+            ],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 7 << 1,
+                threads: [1, 1, 1],
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st))
+            .expect("resource::track");
+        let stage_io = io::raise(&p, &native).expect("io::raise");
+        let lowered = super::lower(&super::Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &stage_io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+        })
+        .expect("lower");
+        lowered.dxil
+    }
+
+    #[test]
+    fn cross_parameter_float_uav_store_vetoes_but_cross_parameter_srv_does_not() {
+        // Two root parameters bound to UAVs (one packed-word store, one float store):
+        // cross-parameter UAV aliasing must veto textureStore.i32.
+        let vetoed = dxil_names(&emit_two_param_image_cs(true));
+        assert!(vetoed.iter().any(|n| n == "dx.op.textureStore.f32"), "{vetoed:?}");
+        assert!(!vetoed.iter().any(|n| n == "dx.op.textureStore.i32"), "{vetoed:?}");
+
+        // Distinct root parameter SRV float load does not alias a UAV view:
+        // packed-word UAV store still emits textureStore.i32.
+        let preserved = dxil_names(&emit_two_param_image_cs(false));
+        assert!(preserved.iter().any(|n| n == "dx.op.textureStore.i32"), "{preserved:?}");
+        assert!(!preserved.iter().any(|n| n == "dx.op.textureStore.f32"), "{preserved:?}");
     }
 }
