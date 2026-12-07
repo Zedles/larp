@@ -1300,12 +1300,59 @@ fn spawn_xma_workers_with<T>(
     (out, total)
 }
 
+struct WorkerWake {
+    parked: [AtomicBool; XMA_WORKERS],
+    dirty: [AtomicBool; XMA_WORKERS],
+}
+
+impl WorkerWake {
+    const fn new() -> Self {
+        Self {
+            parked: [const { AtomicBool::new(false) }; XMA_WORKERS],
+            dirty: [const { AtomicBool::new(false) }; XMA_WORKERS],
+        }
+    }
+
+    fn take_dirty(&self, worker_id: usize) -> bool {
+        self.dirty[worker_id].swap(false, Ordering::SeqCst)
+    }
+
+    fn park_if_clean(&self, worker_id: usize, timeout: std::time::Duration) {
+        if self.dirty[worker_id].load(Ordering::Acquire) {
+            return;
+        }
+        self.parked[worker_id].store(true, Ordering::SeqCst);
+        if !self.dirty[worker_id].load(Ordering::SeqCst) {
+            std::thread::park_timeout(timeout);
+        }
+        self.parked[worker_id].store(false, Ordering::Release);
+    }
+
+    fn wake_target(&self, threads: &[(usize, std::thread::Thread)], slot_index: Option<usize>) {
+        let wake_one = |(worker_id, thread): &(usize, std::thread::Thread)| {
+            self.dirty[*worker_id].store(true, Ordering::SeqCst);
+            if self.parked[*worker_id].load(Ordering::SeqCst)
+                && self.parked[*worker_id].swap(false, Ordering::AcqRel)
+            {
+                thread.unpark();
+            }
+        };
+        if let Some(slot) = slot_index {
+            let owner = slot % threads.len();
+            wake_one(&threads[owner]);
+        } else {
+            for entry in threads {
+                wake_one(entry);
+            }
+        }
+    }
+}
+
 fn wake_decoder_impl(slot_index: Option<usize>) {
     static DECODERS: OnceLock<Vec<(usize, std::thread::Thread)>> = OnceLock::new();
     static ACTIVE_WORKERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
     static WORKERS_READY: AtomicBool = AtomicBool::new(false);
-    static PARKED: [AtomicBool; XMA_WORKERS] = [const { AtomicBool::new(false) }; XMA_WORKERS];
-    static DIRTY: [AtomicBool; XMA_WORKERS] = [const { AtomicBool::new(false) }; XMA_WORKERS];
+    static WAKE: WorkerWake = WorkerWake::new();
     let threads = DECODERS.get_or_init(|| {
         let priority = std::env::var("LARP_XMA_PRIORITY")
             .ok()
@@ -1327,21 +1374,14 @@ fn wake_decoder_impl(slot_index: Option<usize>) {
                     let workers = ACTIVE_WORKERS.load(Ordering::Acquire).max(1);
                     let mut busy = Vec::new();
                     loop {
-                        DIRTY[worker_id].store(false, Ordering::SeqCst);
+                        let _ = WAKE.take_dirty(worker_id);
                         #[cfg(feature = "diagnostics")]
                         if worker_id == 0 {
                             voice_log(&xma());
                         }
                         xma().pump_partition(&mut busy, worker_id, workers);
-                        if DIRTY[worker_id].load(Ordering::Acquire) {
-                            continue;
-                        }
-                        PARKED[worker_id].store(true, Ordering::SeqCst);
-                        if !DIRTY[worker_id].load(Ordering::SeqCst) {
-                            // A 256-byte output block lasts 2.7 ms at 48 kHz mono.
-                            std::thread::park_timeout(std::time::Duration::from_millis(2));
-                        }
-                        PARKED[worker_id].store(false, Ordering::Release);
+                        // A 256-byte output block lasts 2.7 ms at 48 kHz mono.
+                        WAKE.park_if_clean(worker_id, std::time::Duration::from_millis(2));
                     }
                 });
             decoder_thread(res).ok_or_else(|| std::io::Error::other("XMA decoder thread did not start"))
@@ -1358,20 +1398,7 @@ fn wake_decoder_impl(slot_index: Option<usize>) {
     if threads.is_empty() {
         return;
     }
-    let wake_one = |(worker_id, thread): &(usize, std::thread::Thread)| {
-        DIRTY[*worker_id].store(true, Ordering::SeqCst);
-        if PARKED[*worker_id].load(Ordering::SeqCst) && PARKED[*worker_id].swap(false, Ordering::AcqRel) {
-            thread.unpark();
-        }
-    };
-    if let Some(slot) = slot_index {
-        let owner = slot % threads.len();
-        wake_one(&threads[owner]);
-    } else {
-        for entry in threads {
-            wake_one(entry);
-        }
-    }
+    WAKE.wake_target(threads, slot_index);
 }
 
 fn wake_decoder_slot(slot_index: u32) {
@@ -1380,7 +1407,80 @@ fn wake_decoder_slot(slot_index: u32) {
 
 #[cfg(test)]
 mod xma_worker_tests {
-    use super::{spawn_xma_workers_with, xma_worker_slots};
+    use super::{WorkerWake, spawn_xma_workers_with, xma_worker_slots};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn targeted_wake_unparks_owning_worker_without_lost_notification() {
+        let wake = Arc::new(WorkerWake::new());
+        let stop = Arc::new(AtomicBool::new(false));
+        let wakes = Arc::new([AtomicUsize::new(0), AtomicUsize::new(0)]);
+        let mut handles = Vec::new();
+        let mut threads = Vec::new();
+
+        for worker_id in 0..2usize {
+            let w = wake.clone();
+            let s = stop.clone();
+            let c = wakes.clone();
+            let h = std::thread::spawn(move || {
+                while !s.load(Ordering::Acquire) {
+                    w.park_if_clean(worker_id, Duration::from_secs(5));
+                    if s.load(Ordering::Acquire) {
+                        break;
+                    }
+                    if w.take_dirty(worker_id) {
+                        c[worker_id].fetch_add(1, Ordering::SeqCst);
+                    }
+                }
+            });
+            threads.push((worker_id, h.thread().clone()));
+            handles.push(h);
+        }
+
+        let wait_until = |cond: &dyn Fn() -> bool, msg: &str| {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !cond() {
+                assert!(Instant::now() < deadline, "timed out waiting for: {msg}");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+
+        // Wait until both workers are parked.
+        wait_until(
+            &|| wake.parked[0].load(Ordering::SeqCst) && wake.parked[1].load(Ordering::SeqCst),
+            "both workers parked",
+        );
+
+        // Odd slot (1) must wake only worker 1.
+        wake.wake_target(&threads, Some(1));
+        wait_until(&|| wakes[1].load(Ordering::SeqCst) == 1, "worker 1 woke for slot 1");
+        assert_eq!(wakes[0].load(Ordering::SeqCst), 0, "worker 0 must stay parked for odd slot");
+
+        // Wait until worker 1 parks again, then even slot (4) must wake only worker 0.
+        wait_until(&|| wake.parked[1].load(Ordering::SeqCst), "worker 1 re-parked");
+        wake.wake_target(&threads, Some(4));
+        wait_until(&|| wakes[0].load(Ordering::SeqCst) == 1, "worker 0 woke for slot 4");
+        assert_eq!(wakes[1].load(Ordering::SeqCst), 1, "worker 1 must stay parked for even slot");
+
+        // Broadcast wake (`None`) wakes both workers without losing either notification.
+        wait_until(
+            &|| wake.parked[0].load(Ordering::SeqCst) && wake.parked[1].load(Ordering::SeqCst),
+            "both workers re-parked before broadcast",
+        );
+        wake.wake_target(&threads, None);
+        wait_until(
+            &|| wakes[0].load(Ordering::SeqCst) == 2 && wakes[1].load(Ordering::SeqCst) == 2,
+            "both workers woke on broadcast",
+        );
+
+        stop.store(true, Ordering::Release);
+        wake.wake_target(&threads, None);
+        for h in handles {
+            h.join().unwrap();
+        }
+    }
 
     #[test]
     fn partial_spawn_failure_falls_back_to_single_worker_covering_all_slots() {
