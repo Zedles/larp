@@ -6161,6 +6161,26 @@ pub(crate) fn settle_now(why: usize) {
     host.settle(&mut submitted, why);
 }
 
+/// Whether the swap chain's buffers may be made again: frame generation's
+/// lists must have run, or they may still name a buffer. Said for the first
+/// few refusals and then at each doubling (a removed device never lets it
+/// through).
+fn before_resize_ready(frame: u64) -> bool {
+    if crate::dlssfg::before_resize() {
+        return true;
+    }
+    static NOT_YET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = NOT_YET.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if n <= 4 || n.is_power_of_two() {
+        tracing::warn!(
+            frame,
+            times = n,
+            "swap chain: buffers not made again yet, frame generation's lists still run"
+        );
+    }
+    false
+}
+
 /// [`settle_now`] for a fence the title blocks on.
 pub(crate) fn settle_for_fence() {
     settle_now(WHY_FENCE);
@@ -9843,12 +9863,30 @@ impl Host {
     /// own, and writes those and the swap chain's buffer: nothing a flight
     /// lands, so it is no flight and nothing settles for it.
     pub(crate) fn run_own(&self, list: &ID3D12GraphicsCommandList, fence: &ID3D12Fence, value: u64) -> windows::core::Result<()> {
-        // SAFETY: a closed list, our queue and the caller's fence.
-        unsafe {
-            self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
-            self.queues[crate::queues::GRAPHICS].Signal(fence, value)?;
-        }
+        Self::run_then_signal(
+            // SAFETY: a closed list and our queue.
+            || unsafe {
+                self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
+                Ok(())
+            },
+            // SAFETY: our queue and the caller's fence.
+            || unsafe { self.queues[crate::queues::GRAPHICS].Signal(fence, value) },
+        )?;
         self.card_sent(crate::queues::GRAPHICS);
+        Ok(())
+    }
+
+    /// Runs `exec`, then `signal`. A signal that fails after the run counts as
+    /// sent (`Ok`): the caller must neither reuse nor release what the card
+    /// may still run. A list that did not run is still an error.
+    fn run_then_signal(
+        exec: impl FnOnce() -> windows::core::Result<()>,
+        signal: impl FnOnce() -> windows::core::Result<()>,
+    ) -> windows::core::Result<()> {
+        exec()?;
+        if let Err(e) = signal() {
+            tracing::warn!(error = %e, "own list: sent with no signal after it; kept");
+        }
         Ok(())
     }
 
@@ -14592,7 +14630,9 @@ impl Host {
             );
             // As before a resize: nothing of ours still holds a back buffer.
             settle_now(WHY_SYNC);
-            crate::dlssfg::before_resize();
+            if !before_resize_ready(frame) {
+                return None;
+            }
             crate::slfg::resizing();
             // Not the window shown in any more: until a swap chain is made
             // for another, the helpers that read it find none.
@@ -14612,7 +14652,9 @@ impl Host {
         if (p.width, p.height, p.format) != (width, height, format) {
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);
-            crate::dlssfg::before_resize();
+            if !before_resize_ready(frame) {
+                return None;
+            }
             crate::slfg::resizing();
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
@@ -16687,5 +16729,39 @@ pub(crate) mod pix_test_support {
                 MockListPixOp::Close,
             ]
         );
+    }
+}
+
+#[cfg(test)]
+mod run_own_tests {
+    use super::Host;
+    use windows::Win32::Foundation::E_FAIL;
+
+    #[test]
+    fn a_failed_signal_counts_as_sent() {
+        let mut signalled = false;
+        let result = Host::run_then_signal(
+            || Ok(()),
+            || {
+                signalled = true;
+                Err(windows::core::Error::from(E_FAIL))
+            },
+        );
+        assert!(result.is_ok());
+        assert!(signalled);
+    }
+
+    #[test]
+    fn a_list_that_did_not_run_is_still_an_error() {
+        let mut signalled = false;
+        let result = Host::run_then_signal(
+            || Err(windows::core::Error::from(E_FAIL)),
+            || {
+                signalled = true;
+                Ok(())
+            },
+        );
+        assert!(result.is_err());
+        assert!(!signalled);
     }
 }
