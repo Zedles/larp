@@ -1312,6 +1312,38 @@ fn sweep() {
     crate::heapfeed::trim_uploads(finished, now);
 }
 
+/// At a quiescent submit boundary, let ended title views stop pinning a
+/// superseded pool's heap. The ordinary sweep can also run behind flights,
+/// so descriptor edits must not be added to that path.
+fn reclaim_pool_views() {
+    static LAST: Mutex<(u64, u64, u64)> = Mutex::new((0, 0, 0));
+    let before = crate::regions::pool_placements();
+    if before < 2 || started() > finished() {
+        return;
+    }
+    let now = now_ms();
+    let ended = crate::descriptor::ended_count();
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if last.0 == before && (last.1 == ended || now < last.2 + 1000) {
+        return;
+    }
+    // A generation change must also reconsider views that ended before the
+    // old reservation was superseded. On later passes use the bounded log.
+    let entries = (last.0 == before)
+        .then(|| crate::descriptor::ended_in(last.1, ended))
+        .flatten()
+        .map(|mut entries| {
+            entries.sort_unstable();
+            entries.dedup();
+            entries
+        });
+    let count = crate::descriptor::reclaim_pool_views(before, entries.as_deref());
+    if count > 0 || last.0 != before {
+        tracing::info!(before, count, "alias pool: retired ended views of superseded placements");
+    }
+    *last = (before, ended, now);
+}
+
 /// The number of the last submission finished (waited for, or landed).
 pub(crate) fn finished() -> u64 {
     FINISHED.load(Ordering::Acquire)
@@ -11256,6 +11288,9 @@ impl Host {
         let now = now_ms();
         if should_sweep_before_submit(behind, now, SWEPT.load(Ordering::Relaxed)) {
             sweep();
+            if !behind {
+                reclaim_pool_views();
+            }
             SWEPT.store(now_ms(), Ordering::Relaxed);
         }
     }

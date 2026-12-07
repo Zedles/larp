@@ -1248,6 +1248,34 @@ impl HostHeap {
         f()
     }
 
+    /// Release only slots whose title resource is dead AND whose placed backing
+    /// belongs to a superseded reservation. A live title view must keep working.
+    pub(super) fn reclaim_pool_views(&self, before: u64, ended: Option<&[u32]>) -> usize {
+        use std::sync::atomic::Ordering::Relaxed;
+        let candidate = |key: u64| {
+            key != 0 && key != REMADE_AWAY && (key >> 32) as u32 >> super::KIND_SHIFT == 0
+                && ended.is_none_or(|entries| entries.binary_search(&(key as u32)).is_ok())
+        };
+        let mut reclaimed = 0;
+        for (index, made) in self.made.iter().enumerate() {
+            if !candidate(made.load(Relaxed)) {
+                continue;
+            }
+            self.apart(index as u32, || {
+                let key = made.load(Relaxed);
+                if candidate(key)
+                    && self.kept[index].lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+                        .and_then(crate::poolheap::generation).is_some_and(|generation| generation < before)
+                    && view_at(key as u32, (key >> 32) as u32).is_none()
+                {
+                    self.unmake(index as u32);
+                    reclaimed += 1;
+                }
+            });
+        }
+        reclaimed
+    }
+
     /// Makes host slot `index` null again, as it is before its view is
     /// made: a null view of the kind it held.
     fn unmake(&self, index: u32) {
@@ -4332,6 +4360,35 @@ mod tests {
         // keeps the title's count (and is refused as past the end).
         assert_eq!(elements_inside(182452224 / 4, 16, 4, 182452224), 16);
         assert_eq!(elements_inside(182452224 / 4 - 1, 16, 4, 182452224), 1);
+    }
+
+    #[test]
+    #[ignore = "requires a D3D12 device"]
+    fn a_released_view_stops_holding_a_superseded_pool() {
+        use windows::core::Interface;
+
+        let host = host().expect("a D3D12 device");
+        let mirror = HostHeap::new(false, 1).expect("a view heap");
+        let (buffer, heap) = host.uav_buffer_in_heap(crate::hostmem::Pool::AliasPool, 65536, 0)
+            .expect("a placed buffer");
+        assert!(crate::poolheap::hold(&buffer, &heap, 1));
+
+        // The title resource is only an identity in the view table.
+        let resource = buffer.as_raw() as usize;
+        let [entry, generation] = crate::descriptor::words_for(View::Shader(resource, None));
+        mirror.raw_at(0, &buffer, 0, 65536);
+        mirror.made[0].store(u64::from(generation) << 32 | u64::from(entry), std::sync::atomic::Ordering::Relaxed);
+        drop(buffer);
+        drop(heap);
+
+        assert_eq!(mirror.reclaim_pool_views(2, None), 0, "the title still owns the view");
+        crate::descriptor::forget(resource);
+        assert_eq!(mirror.reclaim_pool_views(1, None), 0, "the pool is still current");
+        assert_eq!(mirror.reclaim_pool_views(2, Some(&[])), 0, "the entry is outside this batch");
+        assert!(mirror.keeps(0));
+        assert_eq!(mirror.reclaim_pool_views(2, Some(&[entry])), 1);
+        assert!(!mirror.keeps(0));
+        assert_eq!(mirror.reclaim_pool_views(2, None), 0);
     }
 
     /// Typed buffer views of integer formats are marked in the table of
