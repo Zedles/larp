@@ -873,7 +873,7 @@ impl Xma {
         });
         slot.state.store(SLOT_ACTIVE, Ordering::Release);
         drop(voice);
-        wake_decoder();
+        wake_decoder_slot(index);
     }
 
     fn disable(&self, index: u32) {
@@ -927,19 +927,27 @@ impl Xma {
         taken.takes += 1;
         taken.partial_takes += u32::from(blocks < size);
         drop(taken);
-        wake_decoder();
+        wake_decoder_slot(index);
     }
 
     /// Fill enabled contexts one block per round, releasing the voice's
     /// lock between blocks. Reuse the worker's list between passes.
+    #[cfg(test)]
     fn pump(&self, busy: &mut Vec<u32>) {
+        self.pump_partition(busy, 0, 1);
+    }
+
+    /// Fill the enabled contexts belonging to `worker_id` out of `workers`
+    /// (`index % workers == worker_id`), releasing each voice's lock between
+    /// blocks so concurrent workers never contend on the same slot.
+    fn pump_partition(&self, busy: &mut Vec<u32>, worker_id: usize, workers: usize) {
         if self.array == 0 {
             return;
         }
         let start = Instant::now();
         busy.clear();
-        busy.extend((0..self.slots.len() as u32).filter(|&i| {
-            self.slots[i as usize].state.load(Ordering::Acquire) != SLOT_INACTIVE
+        busy.extend((worker_id..self.slots.len()).step_by(workers).filter_map(|i| {
+            (self.slots[i].state.load(Ordering::Acquire) != SLOT_INACTIVE).then_some(i as u32)
         }));
         let mut active = 0;
         let mut first = true;
@@ -1237,50 +1245,168 @@ fn voice_log(xma: &Xma) {
 /// threads starved the decoder: a voice's output ring ran dry under a
 /// submission's load and the audio lagged and stuttered (#1970). At the
 /// helpers' level it takes its turn again; a user of many cores who
-/// rather keeps the decoder out of the way of everything sets 0. If the
-/// thread does not start, the log says so and there is nothing to wake.
-fn wake_decoder() {
-    static DECODER: OnceLock<Option<std::thread::Thread>> = OnceLock::new();
-    static PARKED: AtomicBool = AtomicBool::new(false);
-    static DIRTY: AtomicBool = AtomicBool::new(false);
-    let Some(thread) = DECODER.get_or_init(|| {
+/// rather keeps the decoder out of the way of everything sets 0. If no
+/// worker thread starts, the log says so and there is nothing to wake.
+const XMA_WORKERS: usize = 2;
+
+/// Computes the `(worker_id, total_workers)` assignment for a set of spawn
+/// outcomes so a partial spawn failure cleanly falls back to 1 worker covering
+/// all slots (no orphaned even/odd partition and no mismatched wake slot).
+fn xma_worker_slots(spawned_ok: &[bool]) -> Vec<(usize, usize)> {
+    let total = spawned_ok.iter().filter(|&&ok| ok).count();
+    if total == 0 {
+        return Vec::new();
+    }
+    let mut next_id = 0usize;
+    let mut out = Vec::with_capacity(total);
+    for &ok in spawned_ok {
+        if ok {
+            out.push((next_id, total));
+            next_id += 1;
+        }
+    }
+    out
+}
+
+fn spawn_xma_workers_with<T>(
+    mut spawn: impl FnMut(usize) -> Result<T, std::io::Error>,
+) -> (Vec<(usize, T)>, usize) {
+    let mut ok_mask = [false; XMA_WORKERS];
+    let mut handles: Vec<Option<T>> = Vec::with_capacity(XMA_WORKERS);
+    for attempt in 0..XMA_WORKERS {
+        let worker_id = handles.iter().filter(|h| h.is_some()).count();
+        match spawn(worker_id) {
+            Ok(handle) => {
+                ok_mask[attempt] = true;
+                handles.push(Some(handle));
+            }
+            Err(e) => {
+                tracing::warn!(attempt, error = %e, "XMA decoder: worker failed to spawn");
+                handles.push(None);
+            }
+        }
+    }
+    let plan = xma_worker_slots(&ok_mask);
+    let total = plan.len();
+    let mut out = Vec::with_capacity(total);
+    for (handle, (worker_id, _)) in handles.into_iter().flatten().zip(plan) {
+        out.push((worker_id, handle));
+    }
+    (out, total)
+}
+
+fn wake_decoder_impl(slot_index: Option<usize>) {
+    static DECODERS: OnceLock<Vec<(usize, std::thread::Thread)>> = OnceLock::new();
+    static ACTIVE_WORKERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
+    static WORKERS_READY: AtomicBool = AtomicBool::new(false);
+    static PARKED: [AtomicBool; XMA_WORKERS] = [const { AtomicBool::new(false) }; XMA_WORKERS];
+    static DIRTY: [AtomicBool; XMA_WORKERS] = [const { AtomicBool::new(false) }; XMA_WORKERS];
+    let threads = DECODERS.get_or_init(|| {
         let priority = std::env::var("LARP_XMA_PRIORITY")
             .ok()
             .and_then(|v| v.trim().parse::<i32>().ok())
             .map_or(1, |p| p.clamp(-2, 2));
-        tracing::info!(priority, "XMA decoder: thread (LARP_XMA_PRIORITY)");
-        decoder_thread(std::thread::Builder::new()
-            .name("larp XMA decoder".into())
-            .spawn(move || {
-                #[cfg(windows)]
-                if priority != 0 {
-                    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
-                    // SAFETY: this thread's own priority.
-                    unsafe { SetThreadPriority(GetCurrentThread(), priority) };
-                }
-                let mut busy = Vec::new();
-                loop {
-                    DIRTY.store(false, Ordering::SeqCst);
-                    #[cfg(feature = "diagnostics")]
-                    voice_log(&xma());
-                    xma().pump(&mut busy);
-                    if DIRTY.load(Ordering::Acquire) {
-                        continue;
+        let (spawned, total) = spawn_xma_workers_with(|worker_id| {
+            let res = std::thread::Builder::new()
+                .name(format!("larp XMA decoder {worker_id}"))
+                .spawn(move || {
+                    #[cfg(windows)]
+                    if priority != 0 {
+                        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
+                        // SAFETY: this thread's own priority.
+                        unsafe { SetThreadPriority(GetCurrentThread(), priority) };
                     }
-                    PARKED.store(true, Ordering::SeqCst);
-                    if !DIRTY.load(Ordering::SeqCst) {
-                        // A 256-byte output block lasts 2.7 ms at 48 kHz mono.
-                        std::thread::park_timeout(std::time::Duration::from_millis(2));
+                    while !WORKERS_READY.load(Ordering::Acquire) {
+                        std::thread::yield_now();
                     }
-                    PARKED.store(false, Ordering::Release);
-                }
-            }))
-    }) else {
+                    let workers = ACTIVE_WORKERS.load(Ordering::Acquire).max(1);
+                    let mut busy = Vec::new();
+                    loop {
+                        DIRTY[worker_id].store(false, Ordering::SeqCst);
+                        #[cfg(feature = "diagnostics")]
+                        if worker_id == 0 {
+                            voice_log(&xma());
+                        }
+                        xma().pump_partition(&mut busy, worker_id, workers);
+                        if DIRTY[worker_id].load(Ordering::Acquire) {
+                            continue;
+                        }
+                        PARKED[worker_id].store(true, Ordering::SeqCst);
+                        if !DIRTY[worker_id].load(Ordering::SeqCst) {
+                            // A 256-byte output block lasts 2.7 ms at 48 kHz mono.
+                            std::thread::park_timeout(std::time::Duration::from_millis(2));
+                        }
+                        PARKED[worker_id].store(false, Ordering::Release);
+                    }
+                });
+            decoder_thread(res).ok_or_else(|| std::io::Error::other("XMA decoder thread did not start"))
+        });
+        ACTIVE_WORKERS.store(total.max(1), Ordering::Release);
+        WORKERS_READY.store(true, Ordering::Release);
+        tracing::info!(
+            priority,
+            workers = total,
+            "XMA decoder: threads (LARP_XMA_PRIORITY)"
+        );
+        spawned
+    });
+    if threads.is_empty() {
         return;
+    }
+    let wake_one = |(worker_id, thread): &(usize, std::thread::Thread)| {
+        DIRTY[*worker_id].store(true, Ordering::SeqCst);
+        if PARKED[*worker_id].load(Ordering::SeqCst) && PARKED[*worker_id].swap(false, Ordering::AcqRel) {
+            thread.unpark();
+        }
     };
-    DIRTY.store(true, Ordering::SeqCst);
-    if PARKED.load(Ordering::SeqCst) && PARKED.swap(false, Ordering::AcqRel) {
-        thread.unpark();
+    if let Some(slot) = slot_index {
+        let owner = slot % threads.len();
+        wake_one(&threads[owner]);
+    } else {
+        for entry in threads {
+            wake_one(entry);
+        }
+    }
+}
+
+fn wake_decoder_slot(slot_index: u32) {
+    wake_decoder_impl(Some(slot_index as usize));
+}
+
+#[cfg(test)]
+mod xma_worker_tests {
+    use super::{spawn_xma_workers_with, xma_worker_slots};
+
+    #[test]
+    fn partial_spawn_failure_falls_back_to_single_worker_covering_all_slots() {
+        assert_eq!(xma_worker_slots(&[true, true]), vec![(0, 2), (1, 2)]);
+        assert_eq!(xma_worker_slots(&[true, false]), vec![(0, 1)]);
+        assert_eq!(xma_worker_slots(&[false, true]), vec![(0, 1)]);
+        assert_eq!(xma_worker_slots(&[false, false]), Vec::<(usize, usize)>::new());
+
+        // Exercise the production spawn helper with injected spawn failures.
+        let mut attempt = 0usize;
+        let (workers, total) = spawn_xma_workers_with(|worker_id| {
+            let cur = attempt;
+            attempt += 1;
+            if cur == 0 {
+                Err(std::io::Error::other("simulated spawn failure"))
+            } else {
+                Ok(worker_id)
+            }
+        });
+        assert_eq!(total, 1);
+        assert_eq!(workers, vec![(0, 0)]);
+
+        // Verify partition coverage for both 2-worker and 1-worker fallback.
+        for plan in [xma_worker_slots(&[true, true]), xma_worker_slots(&[false, true])] {
+            let mut covered: Vec<usize> = plan
+                .iter()
+                .flat_map(|&(id, total)| (id..17).step_by(total))
+                .collect();
+            covered.sort_unstable();
+            assert_eq!(covered, (0..17).collect::<Vec<_>>());
+        }
     }
 }
 
@@ -2476,6 +2602,105 @@ mod tests {
         let dropped = message.dropped;
         assert_eq!(dropped, 2);
         (m.release)(acp);
+    }
+
+    #[test]
+    fn serial_and_two_worker_partitions_produce_identical_output() {
+        let _serial = lock(&CONTEXT_TESTS);
+        const SLOTS: usize = 6;
+        const ROUNDS: usize = 60;
+        let stream = silent_stream();
+
+        let make_state = || -> (Xma, Vec<u32>, Vec<(*mut std::ffi::c_void, *mut std::ffi::c_void, u32)>) {
+            let mut words = vec![0u32; SLOTS * 16];
+            let mut slots = Vec::with_capacity(SLOTS);
+            let mut bufs = Vec::with_capacity(SLOTS);
+            for i in 0..SLOTS {
+                let (mut input, mut input_apu) = (std::ptr::null_mut(), 0);
+                let (mut output, mut output_apu) = (std::ptr::null_mut(), 0);
+                assert_eq!(ApuAlloc(&mut input, &mut input_apu, 0x1000, 0x800, 1), S_OK);
+                assert_eq!(ApuAlloc(&mut output, &mut output_apu, 0x4000, 0x800, 1), S_OK);
+                // SAFETY: `input` and `output` were just allocated with 0x1000 / 0x4000 bytes.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(stream.as_ptr(), input.cast(), stream.len());
+                    output.cast::<u8>().write_bytes(0, 0x4000);
+                }
+                let mut voice = queued_voice(0);
+                voice.ended = false;
+                slots.push(Slot {
+                    voice: Mutex::new(Some(voice)),
+                    ring: Mutex::new(Taken::default()),
+                    state: AtomicU8::new(SLOT_ACTIVE),
+                });
+                bufs.push((input, output, output_apu));
+                let ctx = Context(unsafe { words.as_mut_ptr().add(i * 16) });
+                ctx.set(0, 2 | 20 << 12 | 1 << 20 | 4 << 22);
+                ctx.set(1, 1 << 31 | 3 << 27);
+                ctx.set(2, 32);
+                ctx.set(3, 32);
+                ctx.set(4, 63);
+                ctx.set(5, input_apu);
+                ctx.set(7, output_apu);
+            }
+            let xma = Xma {
+                array: words.as_mut_ptr() as usize,
+                slots,
+            };
+            (xma, words, bufs)
+        };
+
+        let (serial_xma, _serial_words, serial_bufs) = make_state();
+        let (par_xma, _par_words, par_bufs) = make_state();
+
+        let mut busy = Vec::new();
+        for _ in 0..ROUNDS {
+            for slot in 0..SLOTS as u32 {
+                serial_xma.advance_read(slot, 1);
+            }
+            serial_xma.pump_partition(&mut busy, 0, 1);
+        }
+
+        let par_xma = std::sync::Arc::new(par_xma);
+        let p0 = par_xma.clone();
+        let p1 = par_xma.clone();
+        let w0 = std::thread::spawn(move || {
+            let mut b0 = Vec::new();
+            for _ in 0..ROUNDS {
+                p0.pump_partition(&mut b0, 0, 2);
+                std::thread::yield_now();
+            }
+        });
+        let w1 = std::thread::spawn(move || {
+            let mut b1 = Vec::new();
+            for _ in 0..ROUNDS {
+                p1.pump_partition(&mut b1, 1, 2);
+                std::thread::yield_now();
+            }
+        });
+        for _ in 0..ROUNDS {
+            for slot in 0..SLOTS as u32 {
+                par_xma.advance_read(slot, 1);
+            }
+            std::thread::yield_now();
+        }
+        w0.join().unwrap();
+        w1.join().unwrap();
+        par_xma.pump_partition(&mut Vec::new(), 0, 2);
+        par_xma.pump_partition(&mut Vec::new(), 1, 2);
+
+        for i in 0..SLOTS {
+            let s_blocks = lock(&serial_xma.slots[i].ring).blocks;
+            let p_blocks = lock(&par_xma.slots[i].ring).blocks;
+            assert_eq!(p_blocks, s_blocks, "slot {i} block count mismatch");
+            // SAFETY: both output buffers are 0x4000 bytes.
+            let s_pcm = unsafe { std::slice::from_raw_parts(serial_bufs[i].1.cast::<u8>(), 0x4000) };
+            let p_pcm = unsafe { std::slice::from_raw_parts(par_bufs[i].1.cast::<u8>(), 0x4000) };
+            assert_eq!(p_pcm, s_pcm, "slot {i} PCM output mismatch between serial and 2-worker");
+            ApuFree(serial_bufs[i].0);
+            ApuFree(serial_bufs[i].1);
+            ApuFree(par_bufs[i].0);
+            ApuFree(par_bufs[i].1);
+        }
     }
 
     #[test]
