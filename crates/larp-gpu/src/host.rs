@@ -17626,12 +17626,7 @@ pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lpara
         }
         return false;
     }
-    if message == WM_SYSCOMMAND && (wparam & 0xFFF0) == SC_KEYMENU as usize {
-        // Never enter Windows' modal menu loop on Alt / F10 release: it stalls
-        // the window thread for 30 s until the title watchdog aborts.
-        return true;
-    }
-    if message == WM_SYSKEYUP && (wparam == 0x12 || wparam == 0x79) {
+    if should_swallow_sysmenu(message, wparam, lparam) {
         return true;
     }
     // Alt held: bit 29 of the key's flags.
@@ -17657,6 +17652,19 @@ pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lpara
         report_key_switch(ON_ALT_ENTER.get());
     }
     true
+}
+
+/// Returns `true` when `message` would trigger Windows' synchronous modal menu
+/// loop on a bare `Alt` (`VK_MENU`) or `F10` (`VK_F10`) release (`lparam == 0`
+/// on `SC_KEYMENU`). Leaves `Alt+F4` (`SC_CLOSE`), `Alt+Enter` (`VK_RETURN`),
+/// and `Alt+Space`/`Alt+<letter>` (`SC_KEYMENU` with nonzero `lparam`) intact.
+fn should_swallow_sysmenu(message: u32, wparam: usize, lparam: isize) -> bool {
+    const VK_MENU: usize = 0x12;
+    const VK_F10: usize = 0x79;
+    if message == WM_SYSCOMMAND && (wparam & 0xFFF0) == SC_KEYMENU as usize && lparam == 0 {
+        return true;
+    }
+    message == WM_SYSKEYUP && (wparam == VK_MENU || wparam == VK_F10)
 }
 
 /// Gives `switched` what the window is after the key's switch: borderless
@@ -18480,5 +18488,28 @@ pub(crate) mod pix_test_support {
                 MockListPixOp::Close,
             ]
         );
+    }
+
+    #[test]
+    fn sysmenu_filter_blocks_bare_alt_f10_and_preserves_chords() {
+        const SC_CLOSE: usize = 0xF060;
+        const VK_RETURN: usize = 0x0D;
+        const VK_MENU: usize = 0x12;
+        const VK_F10: usize = 0x79;
+
+        // Bare Alt/F10 release opens Windows' modal menu loop (lparam == 0).
+        assert!(should_swallow_sysmenu(WM_SYSCOMMAND, SC_KEYMENU as usize, 0));
+        // Low 4 bits of wParam on WM_SYSCOMMAND are reserved by Windows.
+        assert!(should_swallow_sysmenu(WM_SYSCOMMAND, (SC_KEYMENU as usize) | 0x000F, 0));
+        assert!(should_swallow_sysmenu(WM_SYSKEYUP, VK_MENU, 0));
+        assert!(should_swallow_sysmenu(WM_SYSKEYUP, VK_F10, 0));
+
+        // Alt+Space / Alt+letter pass a nonzero character code in lparam.
+        assert!(!should_swallow_sysmenu(WM_SYSCOMMAND, SC_KEYMENU as usize, b' ' as isize));
+        assert!(!should_swallow_sysmenu(WM_SYSCOMMAND, SC_KEYMENU as usize, b'F' as isize));
+
+        // Non-menu system commands (Alt+F4) and other syskeys (Alt+Enter) pass through.
+        assert!(!should_swallow_sysmenu(WM_SYSCOMMAND, SC_CLOSE, 0));
+        assert!(!should_swallow_sysmenu(WM_SYSKEYUP, VK_RETURN, 0));
     }
 }
