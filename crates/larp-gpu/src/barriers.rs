@@ -1877,11 +1877,69 @@ mod tests {
                 .expect("readback buffer");
             let readback = readback.unwrap();
 
+            let mut upload: Option<ID3D12Resource> = None;
+            device
+                .CreateCommittedResource3(
+                    &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() },
+                    D3D12_HEAP_FLAG_NONE,
+                    &D3D12_RESOURCE_DESC1 {
+                        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                        Width: 65536,
+                        Height: 1,
+                        DepthOrArraySize: 1,
+                        MipLevels: 1,
+                        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                        ..Default::default()
+                    },
+                    D3D12_BARRIER_LAYOUT_UNDEFINED,
+                    None,
+                    None,
+                    None,
+                    &mut upload,
+                )
+                .expect("upload buffer");
+            let upload = upload.unwrap();
+            {
+                let mut mapped = std::ptr::null_mut();
+                upload.Map(0, None, Some(&mut mapped)).expect("map upload");
+                let slice = std::slice::from_raw_parts_mut(mapped.cast::<u8>(), 32768);
+                slice[..16384].fill(0x5A);
+                slice[16384..].fill(0xA5);
+                upload.Unmap(0, None);
+            }
+
             let shape = [4u32, 3, 1];
             let mip2_slice0 = 2u32; // mip 2 (16x16), slice 0
             let mip1_slice2 = 1 + 2 * 4; // mip 1 (32x32), slice 2 => subresource 9
 
-            // Put subresources into RENDER_TARGET, UNORDERED_ACCESS, and COPY_SOURCE respectively.
+            // Seed subresource 0 (64x64, still in LAYOUT_COMMON) with 0x5A before readback.
+            let sub0_footprint = |offset: u64| D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                Offset: offset,
+                Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                    Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                    Width: 64,
+                    Height: 64,
+                    Depth: 1,
+                    RowPitch: 256,
+                },
+            };
+            {
+                let dst = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(&texture),
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                };
+                let src = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(&upload),
+                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: sub0_footprint(0) },
+                };
+                base_list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
+            }
+
+            // Put subresources into RENDER_TARGET and UNORDERED_ACCESS; leave subresource 0 in LAYOUT_COMMON
+            // (already compatible with both COPY_SOURCE and COPY_DEST so it exercises the no-bracket path).
             let setup = [
                 Texture {
                     sync: [SYNC_ALL, SYNC_ALL],
@@ -1899,21 +1957,12 @@ mod tests {
                     sub: [1, 2, 1, 2, 0, 1],
                     flags: 0,
                 },
-                Texture {
-                    sync: [SYNC_ALL, SYNC_COPY],
-                    access: [ACCESS_COMMON, ACCESS_COPY_SOURCE],
-                    layout: [LAYOUT_COMMON, LAYOUT_COPY_SOURCE],
-                    resource: texture.as_raw(),
-                    sub: [0, 0, 0, 0, 0, 0],
-                    flags: 0,
-                },
             ];
             record_textures(&base_list, &setup);
 
             let entries = [
                 ([mip2_slice0, 0, 0, 0, 0, 0], LAYOUT_RENDER_TARGET),
                 ([1, 2, 1, 2, 0, 1], LAYOUT_UNORDERED_ACCESS),
-                ([0, 0, 0, 0, 0, 0], LAYOUT_COPY_SOURCE),
             ];
 
             for (sub, w, h) in [(mip2_slice0, 16u32, 16u32), (mip1_slice2, 32, 32), (0, 64, 64)] {
@@ -1948,7 +1997,25 @@ mod tests {
                 base_list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
                 if let Some([_, from_b]) = bracket {
                     record_textures(&base_list, &[from_b]);
+                } else {
+                    record(&list, &[Wait::CopyAfter.global()], &[]);
                 }
+            }
+
+            // Immediately overwrite subresource 0 in the same command list with 0xA5;
+            // Wait::CopyAfter must order the prior readback before this write.
+            {
+                let dst = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(&texture),
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                };
+                let src = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(&upload),
+                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: sub0_footprint(16384) },
+                };
+                base_list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
             }
 
             let dump_messages = |queue: &ID3D12InfoQueue| {
@@ -1979,6 +2046,19 @@ mod tests {
             cmd_queue.Signal(&fence, 1).expect("signal");
             fence.SetEventOnCompletion(1, event).expect("SetEventOnCompletion");
             WaitForSingleObject(event, INFINITE);
+
+            // Verify readback captured the original 0x5A contents before the subsequent 0xA5 overwrite.
+            {
+                let mut mapped = std::ptr::null_mut();
+                readback.Map(0, None, Some(&mut mapped)).expect("map readback");
+                let bytes = std::slice::from_raw_parts(mapped.cast::<u8>(), 16384);
+                assert!(
+                    bytes.iter().all(|&b| b == 0x5A),
+                    "subresource 0 readback corrupted by following write (first byte: {:#x})",
+                    bytes[0]
+                );
+                readback.Unmap(0, None);
+            }
 
             let (msg_count, msgs) = dump_messages(&info_queue);
             eprintln!("D3D12 Debug Layer messages: {msg_count}");
