@@ -709,27 +709,39 @@ const VALUE_KIND_MASK: u32 = 0x1F;
 const VALUE_OBJECT: u32 = 0xC;
 const VALUE_OBJECT_OFFSET_WORDS: usize = 4;
 
+/// Whether the lookup's answer at `out` is a class it found: an object
+/// with a pointer. Anything else (a null object, another kind of value)
+/// counts as not found.
+///
+/// # Safety
+/// `out` is null or points at a value of at least
+/// `VALUE_OBJECT_OFFSET_WORDS + 2` words.
+unsafe fn holds_object(out: *const u32) -> bool {
+    !out.is_null()
+        // SAFETY: a value of the caller's, readable as above.
+        && unsafe {
+            *out & VALUE_KIND_MASK == VALUE_OBJECT
+                && out.add(VALUE_OBJECT_OFFSET_WORDS).cast::<usize>().read_unaligned() != 0
+        }
+}
+
 /// In place of the UI runtime's `ApplicationDomain.getDefinition(name)`:
 /// an icon class of the title's is looked up as the look picked now
-/// ([`redirected`]); the title's own name when that class is not found
-/// (a movie we did not serve).
+/// ([`redirected`]); the title's own name when that lookup does not answer
+/// with a class ([`holds_object`]), as for a movie we did not serve.
 unsafe extern "system" fn class_lookup(vm: usize, domain: usize, out: *mut u32, name: *const u8, len: u32) {
     // SAFETY: the function as it was, same signature.
     let original: ClassLookup = unsafe { std::mem::transmute(CLASS_LOOKUP.load(Ordering::Acquire)) };
-    let asked = (!name.is_null() && len > 0 && len <= 256)
+    let asked = (!out.is_null() && !name.is_null() && len > 0 && len <= 256)
         // SAFETY: the caller's string data, `len` bytes long, alive for the call.
         .then(|| unsafe { std::slice::from_raw_parts(name, len as usize) });
     if let Some(alternate) = asked.and_then(redirected) {
         // SAFETY: the title's arguments, with a name of ours that lives as
         // long as the process.
         unsafe { original(vm, domain, out, alternate.as_ptr(), alternate.len() as u32) };
-        // SAFETY: the answer value the lookup has just written.
-        let found = out.is_null()
-            || unsafe {
-                *out & VALUE_KIND_MASK != VALUE_OBJECT
-                    || out.add(VALUE_OBJECT_OFFSET_WORDS).cast::<usize>().read_unaligned() != 0
-            };
-        if found {
+        // SAFETY: `out` is not null, and the lookup has just written its
+        // answer value there.
+        if unsafe { holds_object(out) } {
             return;
         }
     }
@@ -747,7 +759,8 @@ mod tests {
     use super::super::playstation::tests::title_like;
     use super::super::{ICON_CLASS, LIVE_PLATFORM, LOOK_MARKERS, LOOK_PROBE, Style, icon_class};
     use super::{
-        EXPORTED, redirected,
+        CLASS_LOOKUP, EXPORTED, VALUE_OBJECT, VALUE_OBJECT_OFFSET_WORDS, class_lookup, holds_object,
+        redirected,
         CHOICE, Choice, InMemory, LARGEST_MOVIE_BYTES, Location, Request, TEXT_BUFFER_BYTES,
         TITLE, Title, UiString, UiText, address_text, movie_address,
     };
@@ -1011,5 +1024,84 @@ mod tests {
         let all = exported.iter().fold(0, |all, &look| all | look);
         let missing = (0..u64::BITS).find(|&n| all & (1 << n) == 0).unwrap();
         assert_eq!(redirected(&[ICON_CLASS, missing.to_string().as_bytes()].concat()), None);
+    }
+
+    /// What the stand-in lookup answers for a name of ours.
+    static ALTERNATE_ANSWER: AtomicU8 = AtomicU8::new(0);
+    /// The names the stand-in lookup was asked, in order.
+    static ASKED: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
+    /// The object the stand-in answers for the title's own name.
+    const TITLES_CLASS: usize = 0x7171;
+    /// The object it answers for a name of ours that is found.
+    const OUR_CLASS: usize = 0x0042;
+
+    /// A value as the lookup writes it: its kind in the first word, an
+    /// object's pointer at `VALUE_OBJECT_OFFSET_WORDS`.
+    fn value(kind: u32, object: usize) -> [u32; 8] {
+        let mut words = [0u32; 8];
+        words[0] = kind;
+        let pointer = object.to_le_bytes();
+        for (word, bytes) in words[VALUE_OBJECT_OFFSET_WORDS..].iter_mut().zip(pointer.chunks(4)) {
+            *word = u32::from_le_bytes(bytes.try_into().unwrap());
+        }
+        words
+    }
+
+    /// Stands in for the title's lookup: the title's own names are found;
+    /// a name of ours gets [`ALTERNATE_ANSWER`] (0 found, 1 a null object,
+    /// 2 a value of another kind).
+    unsafe extern "system" fn stand_in(_vm: usize, _domain: usize, out: *mut u32, name: *const u8, len: u32) {
+        // SAFETY: the name the hook passes, `len` bytes long.
+        let name = unsafe { std::slice::from_raw_parts(name, len as usize) }.to_vec();
+        let ours = LOOK_MARKERS.contains(&&*name);
+        ASKED.lock().unwrap().push(name);
+        let answer = match (ours, ALTERNATE_ANSWER.load(Ordering::Relaxed)) {
+            (false, _) => value(VALUE_OBJECT, TITLES_CLASS),
+            (true, 0) => value(VALUE_OBJECT, OUR_CLASS),
+            (true, 1) => value(VALUE_OBJECT, 0),
+            (true, _) => value(0, 0),
+        };
+        // SAFETY: the test's answer buffer, as long as `answer`.
+        unsafe { std::ptr::copy_nonoverlapping(answer.as_ptr(), out, answer.len()) };
+    }
+
+    #[test]
+    fn a_lookup_of_ours_that_finds_no_class_falls_back_to_the_titles_name() {
+        CLASS_LOOKUP.store(stand_in as *const () as usize, Ordering::Release);
+        // The live icons' probe is always looked up as a name of ours.
+        let asked = LOOK_PROBE;
+        let object = |out: &[u32; 8]| {
+            let mut pointer = [0u8; 8];
+            for (bytes, word) in pointer.chunks_mut(4).zip(&out[VALUE_OBJECT_OFFSET_WORDS..]) {
+                bytes.copy_from_slice(&word.to_le_bytes());
+            }
+            usize::from_le_bytes(pointer)
+        };
+        for (answer, expected, calls) in [(0, OUR_CLASS, 1), (1, TITLES_CLASS, 2), (2, TITLES_CLASS, 2)] {
+            ALTERNATE_ANSWER.store(answer, Ordering::Relaxed);
+            ASKED.lock().unwrap().clear();
+            let mut out = [0u32; 8];
+            // SAFETY: a value buffer of eight words and a name of `asked.len()` bytes.
+            unsafe { class_lookup(0, 0, out.as_mut_ptr(), asked.as_ptr(), asked.len() as u32) };
+            let names = ASKED.lock().unwrap().clone();
+            assert_eq!(names.len(), calls, "answer {answer}: {names:?}");
+            assert!(LOOK_MARKERS.contains(&&*names[0]), "ours is asked first");
+            if calls == 2 {
+                assert_eq!(names[1], asked, "then the title's own name");
+            }
+            assert_eq!(object(&out), expected, "answer {answer}");
+        }
+    }
+
+    #[test]
+    fn only_an_object_with_a_pointer_counts_as_a_found_class() {
+        // SAFETY: null, or values of eight words.
+        unsafe {
+            assert!(!holds_object(std::ptr::null()));
+            assert!(holds_object(value(VALUE_OBJECT, OUR_CLASS).as_ptr()));
+            assert!(!holds_object(value(VALUE_OBJECT, 0).as_ptr()));
+            assert!(!holds_object(value(0, OUR_CLASS).as_ptr()));
+            assert!(!holds_object(value(VALUE_OBJECT | 0x20, 0).as_ptr()));
+        }
     }
 }
