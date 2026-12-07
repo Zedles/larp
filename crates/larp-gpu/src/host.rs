@@ -7481,7 +7481,22 @@ impl Host {
             });
         };
         let mut first_list: Option<Small> = None;
-        if opt && count > 1 {
+        // Enhanced GLOBAL barriers on D3D12_COMMAND_LIST_TYPE_COPY (AMD SDMA)
+        // can trigger 0x887A0006 device hangs on AMD Windows drivers; order
+        // overlapping runs via separate ExecuteCommandLists submissions on AMD
+        // unless LARP_COPY_ENHANCED_BARRIER=1 is explicitly set.
+        static COPY_ENHANCED_BARRIER: OnceLock<bool> = OnceLock::new();
+        let use_copy_barrier = *COPY_ENHANCED_BARRIER.get_or_init(|| {
+            let env_val = std::env::var("LARP_COPY_ENHANCED_BARRIER").ok();
+            let enabled = copy_enhanced_barrier_enabled(self.is_amd(), env_val.as_deref());
+            tracing::info!(
+                enabled,
+                amd = self.is_amd(),
+                "copy queue: single-list enhanced barrier batching"
+            );
+            enabled
+        });
+        if opt && use_copy_barrier && count > 1 {
             let Some((lease, list)) = self.copy_list() else {
                 fail(format_args!("no list for the copy queue"));
             };
@@ -16886,5 +16901,51 @@ pub(crate) mod pix_test_support {
                 MockListPixOp::Close,
             ]
         );
+    }
+}
+
+/// Returns whether single-list `D3D12_BARRIER_TYPE_GLOBAL` batching on the
+/// copy queue should be used for this adapter (`!is_amd` by default, overridden
+/// by `LARP_COPY_ENHANCED_BARRIER`).
+fn copy_enhanced_barrier_enabled(is_amd: bool, env_val: Option<&str>) -> bool {
+    match env_val.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("1" | "on" | "true" | "yes") => true,
+        Some("0" | "off" | "false" | "no") => false,
+        _ => !is_amd,
+    }
+}
+
+#[cfg(test)]
+mod copy_enhanced_barrier_tests {
+    use super::copy_enhanced_barrier_enabled;
+
+    #[test]
+    fn defaults_off_on_amd_and_on_elsewhere() {
+        assert!(!copy_enhanced_barrier_enabled(true, None));
+        assert!(copy_enhanced_barrier_enabled(false, None));
+    }
+
+    #[test]
+    fn explicit_enable_overrides_amd_default() {
+        for raw in ["1", "on", " TRUE ", "Yes"] {
+            assert!(copy_enhanced_barrier_enabled(true, Some(raw)), "failed for {raw:?}");
+            assert!(copy_enhanced_barrier_enabled(false, Some(raw)), "failed for {raw:?}");
+        }
+    }
+
+    #[test]
+    fn explicit_disable_overrides_non_amd_default() {
+        for raw in ["0", "off", " False ", "NO"] {
+            assert!(!copy_enhanced_barrier_enabled(false, Some(raw)), "failed for {raw:?}");
+            assert!(!copy_enhanced_barrier_enabled(true, Some(raw)), "failed for {raw:?}");
+        }
+    }
+
+    #[test]
+    fn empty_or_unknown_values_fall_back_to_vendor_default() {
+        for raw in ["", "   ", "maybe", "2"] {
+            assert!(!copy_enhanced_barrier_enabled(true, Some(raw)), "failed for {raw:?}");
+            assert!(copy_enhanced_barrier_enabled(false, Some(raw)), "failed for {raw:?}");
+        }
     }
 }
