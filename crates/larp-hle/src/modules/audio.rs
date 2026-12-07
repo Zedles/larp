@@ -19,7 +19,7 @@
 use std::alloc::Layout;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard};
 use std::time::Instant;
 
@@ -1246,24 +1246,81 @@ pub(crate) fn sound_threads() -> bool {
     *ON.get_or_init(|| std::env::var("LARP_SOUND_THREADS").map_or(true, |v| v.trim() != "0"))
 }
 
+/// A thread's place in Windows' class for sound threads, and the pacer place
+/// it holds if any. Dropped, it leaves the class
+/// (`AvRevertMmThreadCharacteristics`) and gives the pacer place back; kept
+/// with [`keep_sound_class`], that happens when the thread exits.
+pub(crate) struct SoundClass {
+    handle: usize,
+    revert: fn(usize),
+    place: Option<&'static AtomicU32>,
+}
+
+impl SoundClass {
+    /// Gives a place of `places` back when dropped.
+    pub(crate) fn holding(mut self, places: &'static AtomicU32) -> Self {
+        self.place = Some(places);
+        self
+    }
+
+    /// A place that runs `revert` instead of leaving Windows' class.
+    #[cfg(test)]
+    pub(crate) fn fake(revert: fn(usize)) -> Self {
+        Self {
+            handle: 0,
+            revert,
+            place: None,
+        }
+    }
+}
+
+impl Drop for SoundClass {
+    fn drop(&mut self) {
+        (self.revert)(self.handle);
+        if let Some(places) = self.place {
+            places.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+}
+
+#[cfg(windows)]
+fn leave_sound_class(handle: usize) {
+    use windows_sys::Win32::System::Threading::AvRevertMmThreadCharacteristics;
+    // SAFETY: a handle `AvSetMmThreadCharacteristicsW` gave this thread.
+    unsafe { AvRevertMmThreadCharacteristics(handle as _) };
+}
+
 /// Puts the calling thread in Windows' class for sound threads ("Pro
-/// Audio", which runs above every thread of a game); false if Windows
+/// Audio", which runs above every thread of a game); None if Windows
 /// refused.
-pub(crate) fn sound_class() -> bool {
+pub(crate) fn sound_class() -> Option<SoundClass> {
     #[cfg(windows)]
     {
         use windows_sys::Win32::System::Threading::AvSetMmThreadCharacteristicsW;
         let name: Vec<u16> = "Pro Audio\0".encode_utf16().collect();
         let mut index = 0u32;
         // SAFETY: a null-terminated name and an output for the task index.
-        !unsafe { AvSetMmThreadCharacteristicsW(name.as_ptr(), &mut index) }.is_null()
+        let handle = unsafe { AvSetMmThreadCharacteristicsW(name.as_ptr(), &mut index) };
+        (!handle.is_null()).then(|| SoundClass {
+            handle: handle as usize,
+            revert: leave_sound_class,
+            place: None,
+        })
     }
     #[cfg(not(windows))]
-    false
+    None
 }
 
 thread_local! {
     static SOUND_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The calling thread's places in the sound class, left at its exit.
+    static SOUND_CLASSES: std::cell::RefCell<Vec<SoundClass>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Keeps `class` until the calling thread exits (now, if it is exiting).
+pub(crate) fn keep_sound_class(class: SoundClass) {
+    let _ = SOUND_CLASSES.try_with(|classes| classes.borrow_mut().push(class));
 }
 
 /// The calling thread of the title works on its sound: it takes decoded
@@ -1273,7 +1330,7 @@ pub(crate) fn sound_thread_seen() {
     if SOUND_THREAD.replace(true) || !sound_threads() {
         return;
     }
-    let class = sound_class();
+    let class = sound_class().map(keep_sound_class).is_some();
     #[cfg(windows)]
     // SAFETY: the current thread's id.
     let thread = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
@@ -1316,7 +1373,7 @@ fn wake_decoder() {
                     use windows_sys::Win32::System::Threading::{
                         GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL,
                     };
-                    let class = sound_class();
+                    let class = sound_class().map(keep_sound_class).is_some();
                     // SAFETY: this thread's own priority.
                     let set = unsafe {
                         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL)

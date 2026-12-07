@@ -173,7 +173,7 @@ thread_local! {
         const { std::cell::Cell::new((0, 0, None)) };
 }
 
-/// The threads [`pacer`] has put in the sound class.
+/// The live threads [`pacer`] has put in the sound class.
 static PACERS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 /// The short sleep at which [`pacer`] starts measuring a thread's work.
@@ -214,20 +214,22 @@ fn busy_percent(cpu: u64, wall: u64) -> u64 {
 
 /// Takes one of the [`PACER_PLACES`] places in `places` and runs `put`; the
 /// place is given back when `put` fails, so a thread Windows refused does not
-/// use one up.
-fn take_place(places: &std::sync::atomic::AtomicU32, put: impl FnOnce() -> bool) -> bool {
+/// use one up, and when the returned class is dropped (at the thread's exit,
+/// with [`keep_sound_class`](super::audio::keep_sound_class)), so the cap
+/// counts live threads, not every thread so far.
+fn take_place(
+    places: &'static std::sync::atomic::AtomicU32,
+    put: impl FnOnce() -> Option<super::audio::SoundClass>,
+) -> Option<super::audio::SoundClass> {
     use std::sync::atomic::Ordering::Relaxed;
-    if places
+    places
         .fetch_update(Relaxed, Relaxed, |n| (n < PACER_PLACES).then_some(n + 1))
-        .is_err()
-    {
-        return false;
-    }
-    let put = put();
-    if !put {
+        .ok()?;
+    let Some(class) = put() else {
         places.fetch_sub(1, Relaxed);
-    }
-    put
+        return None;
+    };
+    Some(class.holding(places))
 }
 
 /// The title paces its sound with threads that sleep 1 and 2 ms, over and
@@ -259,7 +261,10 @@ fn pacer() {
     let Some(at) = at else { return };
     let wall = (at.elapsed().as_nanos() / 100) as u64;
     let busy = busy_percent(thread_cpu().saturating_sub(cpu), wall);
-    let class = busy < PACER_BUSY_BELOW && take_place(&PACERS, super::audio::sound_class);
+    let class = busy < PACER_BUSY_BELOW
+        && take_place(&PACERS, super::audio::sound_class)
+            .map(super::audio::keep_sound_class)
+            .is_some();
     // SAFETY: the current thread's id.
     let thread = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
     tracing::info!(
@@ -338,20 +343,80 @@ mod tests {
 
     #[test]
     fn pacer_places_stop_at_three_and_a_refused_thread_gives_its_place_back() {
+        use super::super::audio::SoundClass;
         use super::{PACER_PLACES, take_place};
         use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
-        let places = AtomicU32::new(0);
+        static PLACES: AtomicU32 = AtomicU32::new(0);
         // Windows refuses the first two: no place is used up.
-        assert!(!take_place(&places, || false));
-        assert!(!take_place(&places, || false));
-        assert_eq!(places.load(Relaxed), 0);
-        for _ in 0..PACER_PLACES {
-            assert!(take_place(&places, || true));
-        }
-        assert_eq!(places.load(Relaxed), PACER_PLACES);
+        assert!(take_place(&PLACES, || None).is_none());
+        assert!(take_place(&PLACES, || None).is_none());
+        assert_eq!(PLACES.load(Relaxed), 0);
+        let held: Vec<_> = (0..PACER_PLACES)
+            .map(|_| take_place(&PLACES, || Some(SoundClass::fake(|_| {}))).unwrap())
+            .collect();
+        assert_eq!(PLACES.load(Relaxed), PACER_PLACES);
         // Full: `put` is not even run.
-        assert!(!take_place(&places, || panic!("full")));
-        assert_eq!(places.load(Relaxed), PACER_PLACES);
+        assert!(take_place(&PLACES, || panic!("full")).is_none());
+        assert_eq!(PLACES.load(Relaxed), PACER_PLACES);
+        drop(held);
+        assert_eq!(PLACES.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn pacer_places_and_sound_class_are_given_back_when_the_thread_exits() {
+        use super::super::audio::{SoundClass, keep_sound_class};
+        use super::{PACER_PLACES, take_place};
+        use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
+        use std::sync::mpsc;
+        static PLACES: AtomicU32 = AtomicU32::new(0);
+        static LEFT: AtomicU32 = AtomicU32::new(0);
+        fn take() -> bool {
+            take_place(&PLACES, || {
+                Some(SoundClass::fake(|_| {
+                    LEFT.fetch_add(1, SeqCst);
+                }))
+            })
+            .map(keep_sound_class)
+            .is_some()
+        }
+        // Far more short-lived threads than places, one after another: each
+        // gets a place and leaves it, and the class, when it exits.
+        for n in 1..=4 * PACER_PLACES {
+            assert!(std::thread::spawn(take).join().unwrap());
+            assert_eq!(PLACES.load(SeqCst), 0);
+            assert_eq!(LEFT.load(SeqCst), n);
+        }
+        let left = LEFT.load(SeqCst);
+        // The cap counts threads alive at once.
+        let hold = || {
+            let (go, wait) = mpsc::channel::<()>();
+            let thread = std::thread::spawn(move || {
+                let got = take();
+                wait.recv().unwrap();
+                got
+            });
+            (go, thread)
+        };
+        let holders: Vec<_> = (0..PACER_PLACES).map(|_| hold()).collect();
+        while PLACES.load(SeqCst) < PACER_PLACES {
+            std::thread::yield_now();
+        }
+        assert!(!std::thread::spawn(take).join().unwrap());
+        assert_eq!(LEFT.load(SeqCst), left);
+        let mut holders = holders.into_iter();
+        let (go, thread) = holders.next().unwrap();
+        go.send(()).unwrap();
+        assert!(thread.join().unwrap());
+        assert_eq!(PLACES.load(SeqCst), PACER_PLACES - 1);
+        assert_eq!(LEFT.load(SeqCst), left + 1);
+        // A thread that comes later gets the place given back.
+        assert!(std::thread::spawn(take).join().unwrap());
+        for (go, thread) in holders {
+            go.send(()).unwrap();
+            assert!(thread.join().unwrap());
+        }
+        assert_eq!(PLACES.load(SeqCst), 0);
+        assert_eq!(LEFT.load(SeqCst), left + 1 + 1 + (PACER_PLACES - 1));
     }
     use super::*;
     use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0, WAIT_TIMEOUT};
