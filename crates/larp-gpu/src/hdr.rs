@@ -12,7 +12,8 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT, DXGI_FORMAT_R10G10B10A2_UNORM,
 };
 use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory1, DXGI_OUTPUT_DESC1, IDXGIFactory1, IDXGIOutput6, IDXGISwapChain3,
+    CreateDXGIFactory1, DXGI_HDR_METADATA_HDR10, DXGI_HDR_METADATA_TYPE_HDR10, DXGI_OUTPUT_DESC1,
+    IDXGIFactory1, IDXGIOutput6, IDXGISwapChain3, IDXGISwapChain4,
 };
 use windows::core::Interface;
 
@@ -55,7 +56,8 @@ pub fn hdr_active() -> bool {
     HDR_ACTIVE.load(Ordering::Relaxed)
 }
 
-/// SDR UI paper white brightness in nits on an HDR10 output (`LARP_HDR_PAPER_WHITE`, 80..=500, default 150).
+/// SDR UI paper white brightness in nits on an HDR10 output (`LARP_HDR_PAPER_WHITE`, 80..=1000, default 203
+/// as BT.2408 writes it; Broadside's `VICTORY_HDR_WHITE` uses the same default and range).
 pub fn paper_white() -> f32 {
     static NITS: OnceLock<f32> = OnceLock::new();
     *NITS.get_or_init(|| {
@@ -64,8 +66,8 @@ pub fn paper_white() -> f32 {
             .ok()
             .and_then(|s| s.trim().parse::<f32>().ok())
             .filter(|v| v.is_finite())
-            .unwrap_or(150.0)
-            .clamp(80.0, 500.0)
+            .unwrap_or(203.0)
+            .clamp(80.0, 1000.0)
     })
 }
 
@@ -133,6 +135,57 @@ pub fn display_info() -> Option<[f32; 3]> {
     })
 }
 
+/// Rec.2020's primaries and the D65 white point as HDR10 metadata carries
+/// them: CIE xy in units of 0.00002, x then y (the same numbers Broadside's
+/// `victory-gpu/src/hdr.rs` writes).
+const META_RED: [u16; 2] = [35400, 14600];
+const META_GREEN: [u16; 2] = [8500, 39850];
+const META_BLUE: [u16; 2] = [6550, 2300];
+const META_WHITE: [u16; 2] = [15635, 16450];
+
+/// Sends the HDR10 static metadata (mastering display primaries and
+/// luminance, content light levels) to the swap chain. Broadside does this in
+/// `enter()`; without it a display tone-maps PQ by guesswork.
+fn send_metadata(swap_chain: &IDXGISwapChain3, shown: [f32; 3]) {
+    let [min, max, max_full] = shown;
+    let meta = DXGI_HDR_METADATA_HDR10 {
+        RedPrimary: META_RED,
+        GreenPrimary: META_GREEN,
+        BluePrimary: META_BLUE,
+        WhitePoint: META_WHITE,
+        MaxMasteringLuminance: max as u32,
+        // in units of 0.0001 nits; rounded, since a 0.00005 black level must not become 0
+        MinMasteringLuminance: (min * 10000.0).round() as u32,
+        MaxContentLightLevel: max as u16,
+        MaxFrameAverageLightLevel: max_full as u16,
+    };
+    match swap_chain.cast::<IDXGISwapChain4>() {
+        Ok(sc4) => {
+            // SAFETY: `meta` is a live DXGI_HDR_METADATA_HDR10 and the slice is its own size.
+            let sent = unsafe {
+                sc4.SetHDRMetaData(
+                    DXGI_HDR_METADATA_TYPE_HDR10,
+                    Some(std::slice::from_raw_parts(
+                        &meta as *const DXGI_HDR_METADATA_HDR10 as *const u8,
+                        std::mem::size_of::<DXGI_HDR_METADATA_HDR10>(),
+                    )),
+                )
+            };
+            match sent {
+                Ok(()) => tracing::info!(
+                    "HDR: metadata sent (Rec.2020 primaries, D65, mastering {}..{} nits, content peak {}, frame average {})",
+                    min,
+                    max,
+                    meta.MaxContentLightLevel,
+                    meta.MaxFrameAverageLightLevel
+                ),
+                Err(e) => tracing::warn!("HDR: the swap chain is G2084/P2020 but the HDR10 metadata was refused ({e})"),
+            }
+        }
+        Err(e) => tracing::warn!("HDR: swap chain has no IDXGISwapChain4 ({e}); HDR10 metadata not sent"),
+    }
+}
+
 /// Configures the swap chain color space for HDR10 when `LARP_HDR=1` is active
 /// and the back buffer is 10-bit (`DXGI_FORMAT_R10G10B10A2_UNORM`).
 pub(crate) fn apply_swap_chain(swap_chain: &IDXGISwapChain3, format: DXGI_FORMAT) {
@@ -146,6 +199,9 @@ pub(crate) fn apply_swap_chain(swap_chain: &IDXGISwapChain3, format: DXGI_FORMAT
     HDR_ACTIVE.store(want_hdr && ok, Ordering::Relaxed);
     if want_hdr {
         if ok {
+            if let Some(shown) = display_info() {
+                send_metadata(swap_chain, shown);
+            }
             tracing::info!("swap chain: HDR10 (DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020) active");
         } else {
             tracing::warn!("swap chain: SetColorSpace1(HDR10) failed; presenting SDR");
