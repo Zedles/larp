@@ -33,7 +33,7 @@ extern "system" fn sleep_from(ms: u32, caller: usize) {
     let place = runtime::main_image()
         .and_then(|base| caller.checked_sub(base))
         .unwrap_or(0);
-    if ms <= 2 {
+    if paces_sound(ms) {
         pacer();
     }
     // SAFETY: plain wait.
@@ -232,12 +232,18 @@ fn take_place(
     Some(class.holding(places))
 }
 
+/// Whether a `Sleep(ms)` is one the sound pacers make ([`pacer`]): 1 or
+/// 2 ms. `Sleep(0)` only yields, so loops of it are not counted.
+fn paces_sound(ms: u32) -> bool {
+    (1..=2).contains(&ms)
+}
+
 /// The title paces its sound with threads that sleep 1 and 2 ms, over and
 /// over, and signal the mixer between: clocks, not workers. Left at normal
 /// priority beside a dozen of its own at the highest, on a PC whose cores are
 /// all busy their signal came 9 to 25 ms late about once a picture frame,
 /// and the sound broke up with it. A thread that has
-/// slept 2 ms or less 600 times and worked under 30 % of the time between its
+/// slept 1 or 2 ms 600 times and worked under 30 % of the time between its
 /// 100th and 600th such sleep is taken for one of them: up to three are put
 /// in Windows' class for sound threads (`LARP_SOUND_THREADS=0`: none).
 fn pacer() {
@@ -316,6 +322,16 @@ pub(crate) fn module() -> HleModule {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn only_1_and_2_ms_sleeps_count_as_pacing() {
+        use super::paces_sound;
+        assert!(!paces_sound(0));
+        assert!(paces_sound(1));
+        assert!(paces_sound(2));
+        assert!(!paces_sound(3));
+        assert!(!paces_sound(u32::MAX));
+    }
 
     #[test]
     fn pacer_counts_starts_at_100_decides_at_600_then_stops() {
