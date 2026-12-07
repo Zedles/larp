@@ -17626,6 +17626,14 @@ pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lpara
         }
         return false;
     }
+    if message == WM_SYSCOMMAND && (wparam & 0xFFF0) == SC_KEYMENU as usize {
+        // Never enter Windows' modal menu loop on Alt / F10 release: it stalls
+        // the window thread for 30 s until the title watchdog aborts.
+        return true;
+    }
+    if message == WM_SYSKEYUP && (wparam == 0x12 || wparam == 0x79) {
+        return true;
+    }
     // Alt held: bit 29 of the key's flags.
     const ALT: isize = 1 << 29;
     // The key was already down: a repeat.
