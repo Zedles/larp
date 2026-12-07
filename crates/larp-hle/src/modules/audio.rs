@@ -1318,6 +1318,20 @@ thread_local! {
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
+/// Windows' `THREAD_PRIORITY_TIME_CRITICAL`.
+const TIME_CRITICAL: i32 = 15;
+
+/// The decoder's thread priority: time critical only once it joined the
+/// sound class; a refused registration keeps `priority` (+1 by default).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn decoder_priority(joined_class: bool, priority: i32) -> i32 {
+    if joined_class {
+        TIME_CRITICAL
+    } else {
+        priority
+    }
+}
+
 /// Keeps `class` until the calling thread exits (now, if it is exiting).
 pub(crate) fn keep_sound_class(class: SoundClass) {
     let _ = SOUND_CLASSES.try_with(|classes| classes.borrow_mut().push(class));
@@ -1370,15 +1384,12 @@ fn wake_decoder() {
             .spawn(move || {
                 #[cfg(windows)]
                 if classed {
-                    use windows_sys::Win32::System::Threading::{
-                        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL,
-                    };
+                    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
                     let class = sound_class().map(keep_sound_class).is_some();
+                    let wanted = decoder_priority(class, priority);
                     // SAFETY: this thread's own priority.
-                    let set = unsafe {
-                        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL)
-                    } != 0;
-                    tracing::info!(class, set, "XMA decoder: sound class, time critical");
+                    let set = unsafe { SetThreadPriority(GetCurrentThread(), wanted) } != 0;
+                    tracing::info!(class, wanted, set, "XMA decoder: sound class, priority");
                 } else if priority != 0 {
                     use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
                     // SAFETY: this thread's own priority.
@@ -1718,6 +1729,13 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decoder_keeps_its_priority_when_the_sound_class_is_refused() {
+        assert_eq!(decoder_priority(false, 1), 1);
+        assert_eq!(decoder_priority(false, -2), -2);
+        assert_eq!(decoder_priority(true, 1), TIME_CRITICAL);
+    }
 
     #[test]
     fn heap_range_check_rejects_overflow_and_out_of_bounds() {
