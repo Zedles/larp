@@ -908,8 +908,9 @@ impl Xma {
         );
     }
 
-    /// Moves the title's read block on, which frees output space.
-    fn advance_read(&self, index: u32, blocks: u32) {
+    /// Moves the title's read block on, which frees output space, without
+    /// touching the process-global decoder worker pool.
+    fn advance_read_no_wake(&self, index: u32, blocks: u32) {
         let Some(context) = self.context(index) else {
             return;
         };
@@ -926,7 +927,11 @@ impl Xma {
         taken.blocks += blocks as usize;
         taken.takes += 1;
         taken.partial_takes += u32::from(blocks < size);
-        drop(taken);
+    }
+
+    /// Moves the title's read block on, which frees output space.
+    fn advance_read(&self, index: u32, blocks: u32) {
+        self.advance_read_no_wake(index, blocks);
         wake_decoder_slot(index);
     }
 
@@ -2626,6 +2631,11 @@ mod tests {
                     output.cast::<u8>().write_bytes(0, 0x4000);
                 }
                 let mut voice = queued_voice(0);
+                // Seed distinct, deterministic non-zero PCM per slot and block so
+                // any frame/slot reordering or dropped sample is caught.
+                voice.pcm = (0..(ROUNDS + 4) * SAMPLES_PER_BLOCK)
+                    .map(|k| (((i as i32 + 1) * 977 + (k as i32) * 31) & 0x7fff) as i16)
+                    .collect();
                 voice.ended = false;
                 slots.push(Slot {
                     voice: Mutex::new(Some(voice)),
@@ -2655,39 +2665,45 @@ mod tests {
         let mut busy = Vec::new();
         for _ in 0..ROUNDS {
             for slot in 0..SLOTS as u32 {
-                serial_xma.advance_read(slot, 1);
+                serial_xma.advance_read_no_wake(slot, 1);
             }
             serial_xma.pump_partition(&mut busy, 0, 1);
         }
 
         let par_xma = std::sync::Arc::new(par_xma);
+        let step_in = std::sync::Arc::new(std::sync::Barrier::new(3));
+        let step_out = std::sync::Arc::new(std::sync::Barrier::new(3));
         let p0 = par_xma.clone();
-        let p1 = par_xma.clone();
+        let (in0, out0) = (step_in.clone(), step_out.clone());
         let w0 = std::thread::spawn(move || {
             let mut b0 = Vec::new();
             for _ in 0..ROUNDS {
+                in0.wait();
                 p0.pump_partition(&mut b0, 0, 2);
-                std::thread::yield_now();
+                out0.wait();
             }
         });
+        let p1 = par_xma.clone();
+        let (in1, out1) = (step_in.clone(), step_out.clone());
         let w1 = std::thread::spawn(move || {
             let mut b1 = Vec::new();
             for _ in 0..ROUNDS {
+                in1.wait();
                 p1.pump_partition(&mut b1, 1, 2);
-                std::thread::yield_now();
+                out1.wait();
             }
         });
         for _ in 0..ROUNDS {
             for slot in 0..SLOTS as u32 {
-                par_xma.advance_read(slot, 1);
+                par_xma.advance_read_no_wake(slot, 1);
             }
-            std::thread::yield_now();
+            step_in.wait();
+            step_out.wait();
         }
         w0.join().unwrap();
         w1.join().unwrap();
-        par_xma.pump_partition(&mut Vec::new(), 0, 2);
-        par_xma.pump_partition(&mut Vec::new(), 1, 2);
 
+        let mut prev_pcm: Option<Vec<u8>> = None;
         for i in 0..SLOTS {
             let s_blocks = lock(&serial_xma.slots[i].ring).blocks;
             let p_blocks = lock(&par_xma.slots[i].ring).blocks;
@@ -2695,6 +2711,11 @@ mod tests {
             // SAFETY: both output buffers are 0x4000 bytes.
             let s_pcm = unsafe { std::slice::from_raw_parts(serial_bufs[i].1.cast::<u8>(), 0x4000) };
             let p_pcm = unsafe { std::slice::from_raw_parts(par_bufs[i].1.cast::<u8>(), 0x4000) };
+            assert!(s_pcm.iter().any(|&b| b != 0), "slot {i} produced all-zero PCM");
+            if let Some(prev) = &prev_pcm {
+                assert_ne!(s_pcm, prev.as_slice(), "slots must have distinguishable PCM output");
+            }
+            prev_pcm = Some(s_pcm.to_vec());
             assert_eq!(p_pcm, s_pcm, "slot {i} PCM output mismatch between serial and 2-worker");
             ApuFree(serial_bufs[i].0);
             ApuFree(serial_bufs[i].1);
