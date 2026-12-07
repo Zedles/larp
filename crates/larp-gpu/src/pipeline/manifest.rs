@@ -580,7 +580,19 @@ mod tests {
         let path = dir.join("module.dll");
         std::fs::write(&path, b"abcd").unwrap();
         let first = module_bytes(&path).unwrap();
+        let before = std::fs::metadata(&path).unwrap();
         std::fs::write(&path, b"abce").unwrap();
+        // The point of the test: the bytes change, the size and the time do
+        // not, so the old path/size/mtime identity would not see it.
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(before.modified().unwrap())
+            .unwrap();
+        let after = std::fs::metadata(&path).unwrap();
+        assert_eq!(after.len(), before.len());
+        assert_eq!(after.modified().unwrap(), before.modified().unwrap());
         let second = module_bytes(&path).unwrap();
         assert_ne!(first, second);
         std::fs::write(&path, b"abcd").unwrap();
