@@ -786,12 +786,29 @@ pub(crate) fn world_loaded() -> bool {
 #[cfg(test)]
 mod world_load_tests {
     use super::{GAMEPLAY_FRAMES, NON_GAMEPLAY_WINDOWS, note_gameplay_frames, note_non_gameplay_window, world_loaded};
-    use std::sync::atomic::Ordering;
+    use std::sync::{Mutex, atomic::Ordering};
+
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    struct ResetGuard {
+        prev_frames: u64,
+        prev_non_gp: u64,
+    }
+
+    impl Drop for ResetGuard {
+        fn drop(&mut self) {
+            GAMEPLAY_FRAMES.store(self.prev_frames, Ordering::Relaxed);
+            NON_GAMEPLAY_WINDOWS.store(self.prev_non_gp, Ordering::Relaxed);
+        }
+    }
 
     #[test]
     fn world_loaded_resets_across_menu_and_world_reload() {
-        GAMEPLAY_FRAMES.store(0, Ordering::Relaxed);
-        NON_GAMEPLAY_WINDOWS.store(0, Ordering::Relaxed);
+        let _serial = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = ResetGuard {
+            prev_frames: GAMEPLAY_FRAMES.swap(0, Ordering::Relaxed),
+            prev_non_gp: NON_GAMEPLAY_WINDOWS.swap(0, Ordering::Relaxed),
+        };
 
         assert!(!world_loaded());
         note_gameplay_frames(119);
