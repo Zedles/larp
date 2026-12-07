@@ -668,12 +668,20 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
                 if waits_for_all() {
                     // Keep synchronous waits for every compute and skin-bake
                     // pipeline (`lasting()`) and during initial world load
-                    // (< 120 gameplay frames) so one-shot setup passes never
-                    // drop. Once the world is loaded, non-lasting graphics
-                    // pipelines build asynchronously on the background workers
-                    // so driving/exploring never stalls for seconds.
-                    let async_ok = !p.lasting() && world_loaded();
-                    if !async_ok {
+                    // (`!PHASES_DONE` or `< 120` gameplay frames). Once in
+                    // gameplay, non-lasting graphics pipelines allow a bounded
+                    // 1-frame miss (`dropped_once`, or repeated async skips when
+                    // `LARP_ASYNC_PIPELINES=1`) so background workers compile them
+                    // without multi-second driving stalls.
+                    let async_ok = should_skip_wait_in_play(
+                        p.lasting(),
+                        world_loaded(),
+                        p.dropped_once.load(Ordering::Relaxed),
+                        async_pipelines_opt_in(),
+                    );
+                    if async_ok {
+                        p.dropped_once.store(true, Ordering::Relaxed);
+                    } else {
                         wait_for(p, frame);
                     }
                 } else {
@@ -780,12 +788,27 @@ pub(crate) fn note_non_gameplay_window() {
 }
 
 pub(crate) fn world_loaded() -> bool {
-    GAMEPLAY_FRAMES.load(Ordering::Relaxed) >= 120
+    PHASES_DONE.load(Ordering::Relaxed) && GAMEPLAY_FRAMES.load(Ordering::Relaxed) >= 120
+}
+
+fn async_pipelines_opt_in() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_ASYNC_PIPELINES")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+    })
+}
+
+fn should_skip_wait_in_play(lasting: bool, loaded: bool, dropped_once: bool, repeat_opt_in: bool) -> bool {
+    !lasting && loaded && (repeat_opt_in || !dropped_once)
 }
 
 #[cfg(test)]
 mod world_load_tests {
-    use super::{GAMEPLAY_FRAMES, NON_GAMEPLAY_WINDOWS, note_gameplay_frames, note_non_gameplay_window, world_loaded};
+    use super::{
+        GAMEPLAY_FRAMES, NON_GAMEPLAY_WINDOWS, PHASES_DONE, note_gameplay_frames, note_non_gameplay_window,
+        should_skip_wait_in_play, world_loaded,
+    };
     use std::sync::{Mutex, atomic::Ordering};
 
     static TEST_LOCK: Mutex<()> = Mutex::new(());
@@ -793,12 +816,14 @@ mod world_load_tests {
     struct ResetGuard {
         prev_frames: u64,
         prev_non_gp: u64,
+        prev_phases: bool,
     }
 
     impl Drop for ResetGuard {
         fn drop(&mut self) {
             GAMEPLAY_FRAMES.store(self.prev_frames, Ordering::Relaxed);
             NON_GAMEPLAY_WINDOWS.store(self.prev_non_gp, Ordering::Relaxed);
+            PHASES_DONE.store(self.prev_phases, Ordering::Relaxed);
         }
     }
 
@@ -808,12 +833,14 @@ mod world_load_tests {
         let _guard = ResetGuard {
             prev_frames: GAMEPLAY_FRAMES.swap(0, Ordering::Relaxed),
             prev_non_gp: NON_GAMEPLAY_WINDOWS.swap(0, Ordering::Relaxed),
+            prev_phases: PHASES_DONE.swap(false, Ordering::Relaxed),
         };
 
+        // Even >=120 high-draw frames before PHASES_DONE must not unlock async skips.
+        note_gameplay_frames(150);
         assert!(!world_loaded());
-        note_gameplay_frames(119);
-        assert!(!world_loaded());
-        note_gameplay_frames(1);
+
+        PHASES_DONE.store(true, Ordering::Relaxed);
         assert!(world_loaded());
 
         note_non_gameplay_window();
@@ -826,6 +853,17 @@ mod world_load_tests {
         assert!(!world_loaded());
         note_gameplay_frames(60);
         assert!(world_loaded());
+    }
+
+    #[test]
+    fn pending_non_lasting_pipeline_bounds_drops_unless_opted_in() {
+        assert!(!should_skip_wait_in_play(false, false, false, false));
+        assert!(!should_skip_wait_in_play(true, true, false, true));
+        // Default: bounded to first miss (dropped_once == false), waits on second use.
+        assert!(should_skip_wait_in_play(false, true, false, false));
+        assert!(!should_skip_wait_in_play(false, true, true, false));
+        // Opt-in (LARP_ASYNC_PIPELINES=1): allows repeated async misses while pending.
+        assert!(should_skip_wait_in_play(false, true, true, true));
     }
 }
 
