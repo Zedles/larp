@@ -6165,10 +6165,26 @@ pub(crate) fn settle_now(why: usize) {
 /// lists must have run, or they may still name a buffer. Said for the first
 /// few refusals and then at each doubling (a removed device never lets it
 /// through).
-fn before_resize_ready(frame: u64) -> bool {
-    if crate::dlssfg::before_resize() {
+fn before_resize_ready(frame: u64, waited: bool) -> bool {
+    if crate::dlssfg::resize_after_wait(waited) {
         return true;
     }
+    not_yet(frame);
+    false
+}
+
+/// Runs `remake` (the swap chain's remake) only when frame generation's lists
+/// have run; `None` when this frame must wait for them.
+fn remaking<T>(frame: u64, waited: bool, remake: impl FnOnce() -> T) -> Option<T> {
+    if !before_resize_ready(frame, waited) {
+        return None;
+    }
+    Some(remake())
+}
+
+/// The warning for a remake held back, said for the first few and then at
+/// each doubling (a removed device never lets it through).
+fn not_yet(frame: u64) {
     static NOT_YET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = NOT_YET.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
     if n <= 4 || n.is_power_of_two() {
@@ -6178,7 +6194,6 @@ fn before_resize_ready(frame: u64) -> bool {
             "swap chain: buffers not made again yet, frame generation's lists still run"
         );
     }
-    false
 }
 
 /// [`settle_now`] for a fence the title blocks on.
@@ -14630,7 +14645,7 @@ impl Host {
             );
             // As before a resize: nothing of ours still holds a back buffer.
             settle_now(WHY_SYNC);
-            if !before_resize_ready(frame) {
+            if !before_resize_ready(frame, crate::dlssfg::before_resize()) {
                 return None;
             }
             crate::slfg::resizing();
@@ -14652,14 +14667,15 @@ impl Host {
         if (p.width, p.height, p.format) != (width, height, format) {
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);
-            if !before_resize_ready(frame) {
+            let Some(resized) = remaking(frame, crate::dlssfg::before_resize(), || {
+                crate::slfg::resizing();
+                // SAFETY: no back buffer is held; every submission was waited for.
+                unsafe {
+                    p.swap_chain
+                        .ResizeBuffers(buffers(), width, height, format, swap_chain_flags())
+                }
+            }) else {
                 return None;
-            }
-            crate::slfg::resizing();
-            // SAFETY: no back buffer is held; every submission was waited for.
-            let resized = unsafe {
-                p.swap_chain
-                    .ResizeBuffers(buffers(), width, height, format, swap_chain_flags())
             };
             match resized {
                 Ok(()) => {
@@ -16729,6 +16745,35 @@ pub(crate) mod pix_test_support {
                 MockListPixOp::Close,
             ]
         );
+    }
+}
+
+#[cfg(test)]
+mod resize_tests {
+    use super::{before_resize_ready, remaking};
+
+    #[test]
+    fn a_timeout_does_not_call_the_remake() {
+        // The closure is the swap chain's remake: it must not run until
+        // every list of ours has run.
+        let mut remade = 0;
+        let resized = remaking(0, false, || {
+            remade += 1;
+        });
+        assert!(resized.is_none());
+        assert_eq!(remade, 0, "the buffers were made again before the lists ran");
+
+        let resized = remaking(0, true, || {
+            remade += 1;
+        });
+        assert!(resized.is_some());
+        assert_eq!(remade, 1, "a completed wait did not let the remake run");
+    }
+
+    #[test]
+    fn a_completed_wait_lets_the_remake_run() {
+        assert!(before_resize_ready(0, true));
+        assert!(!before_resize_ready(0, false));
     }
 }
 

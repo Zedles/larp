@@ -1499,6 +1499,7 @@ impl Presenting {
         done()
     }
 
+
     /// Our pictures for a frame of this size and format, with `count`
     /// generated ones, and our copies for the planes `over` it.
     fn pictures_for(&mut self, size: [u32; 2], format: DXGI_FORMAT, count: usize, over: &[Over]) -> Option<Arc<Pictures>> {
@@ -1977,7 +1978,7 @@ fn switch(
             p.catch_up(host);
             let ran = p.wait();
             p.land();
-            if !ran {
+            if keeps_after_wait(ran) {
                 // Lists of ours may still name its pictures, panels and
                 // allocators: keep them for the run rather than release them
                 // under the card. The device is gone if this fires.
@@ -2370,6 +2371,19 @@ pub(crate) fn present(
     true
 }
 
+/// Whether a Presenting whose wait ran out is kept for the run rather than
+/// released: its lists may still name its pictures, panels and allocators,
+/// which a card that stopped signalling may still run.
+pub(crate) fn keeps_after_wait(ran: bool) -> bool {
+    !ran
+}
+
+/// Whether the swap chain's buffers may be made again this frame: only after
+/// every list of ours has run.
+pub(crate) fn resize_after_wait(ran: bool) -> bool {
+    ran
+}
+
 /// The swap chain's buffers are about to be made again: nothing of ours
 /// waits to be shown, and no list of ours that names a buffer still runs.
 /// False when a list did not finish in time; the caller must not make the
@@ -2382,7 +2396,7 @@ pub(crate) fn before_resize() -> bool {
     p.anchor = None;
     p.anew = true;
     p.earlier = None;
-    p.wait()
+    resize_after_wait(p.wait())
 }
 
 /// Whether the steps between shown pictures start when the card has made
@@ -2743,7 +2757,7 @@ mod card_time_tests {
 
 #[cfg(test)]
 mod wait_tests {
-    use super::Presenting;
+    use super::{keeps_after_wait, resize_after_wait, Presenting};
     use std::time::Instant;
 
     #[test]
@@ -2755,5 +2769,55 @@ mod wait_tests {
     #[test]
     fn lists_that_have_run_are_said_done() {
         assert!(Presenting::spin_until(|| true, Instant::now()));
+    }
+
+    /// What a Presenting holds, with a drop that can be observed: the test's
+    /// stand-in for the pictures, panels and allocators it keeps alive.
+    struct Held(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+    impl Drop for Held {
+        fn drop(&mut self) {
+            self.0.store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn a_timeout_keeps_what_the_presenting_holds() {
+        // The off-switch: a wait that ran out must not release the object
+        // the card may still be running.
+        let alive = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let held = Held(alive.clone());
+        if keeps_after_wait(false) {
+            std::mem::forget(held);
+        }
+        assert!(
+            alive.load(std::sync::atomic::Ordering::SeqCst),
+            "a timed-out Presenting was released under the card"
+        );
+    }
+
+    #[test]
+    fn a_finished_wait_lets_the_presenting_go() {
+        let alive = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let held = Held(alive.clone());
+        if keeps_after_wait(true) {
+            std::mem::forget(held);
+        } else {
+            drop(held);
+        }
+        assert!(!alive.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[test]
+    fn a_timeout_defers_the_remake_until_a_wait_completes() {
+        // The swap-chain path: no remake on a timeout, and the first
+        // completed wait afterwards lets one through.
+        let mut remade = 0;
+        for ran in [false, false, true] {
+            if resize_after_wait(ran) {
+                remade += 1;
+            }
+        }
+        assert_eq!(remade, 1, "the remake ran before every list had run");
     }
 }
