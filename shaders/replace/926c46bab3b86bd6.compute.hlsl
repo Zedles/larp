@@ -109,6 +109,7 @@ cbuffer UserData : register(b0, space0) { uint4 ud[2]; };
 ByteAddressBuffer table_lists : register(t252, space1);
 ByteAddressBuffer view_shifts : register(t253, space1);
 
+// larp: generate sampler interface
 SamplerState samp_a : register(s0, space0);              // 0x92, 0x00c00000, 0x14000000, 0
 SamplerState samp_b : register(s1, space0);              // 0x92, 0x00c00000, 0x14500000, 0
 SamplerState samp_e : register(s2, space0);              // 0, 0x00c00000, 0x18500000, 0
