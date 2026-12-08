@@ -212,8 +212,75 @@ pub fn show_painted(painter: Painter) {
     put_content(Place::Middle, Content::Painted(painter));
 }
 
+/// Normalized layout of the currently shown middle overlay (`Place::Middle`) in
+/// output coordinates `[0..=1]`, updated whenever the middle panel redraws so
+/// mouse hit-testing matches the rendered pixels across all resolutions and
+/// ultrawide aspect-squeeze ratios.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MiddleLayout {
+    /// `[x0, y0, x1, y1]` of the drawn panel/picture inside the output (`0..=1`).
+    pub rect: [f32; 4],
+    /// Grid metrics for a text `Panel` (classic menu); `None` for painted overlays.
+    pub grid: Option<PanelGrid>,
+}
+
+/// Normalized row/column geometry of a classic text `Panel` inside `MiddleLayout::rect`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PanelGrid {
+    pub columns: u16,
+    pub margin_u: f32,
+    pub col_w_u: f32,
+    pub rows: Vec<(f32, f32)>,
+}
+
+static MIDDLE_LAYOUT: Mutex<Option<MiddleLayout>> = Mutex::new(None);
+
+/// Layout of the currently visible middle overlay, if one has been drawn.
+pub fn middle_layout() -> Option<MiddleLayout> {
+    MIDDLE_LAYOUT.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+fn compute_panel_grid(panel: &Panel, look: &Look) -> PanelGrid {
+    let (w, h) = size(panel, look);
+    let fw = (w.max(1)) as f32;
+    let fh = (h.max(1)) as f32;
+    let mut y = top(panel, look);
+    let mut rows = Vec::with_capacity(panel.rows.len());
+    for row in &panel.rows {
+        let rh = row_height(&row.band, look);
+        rows.push((y as f32 / fh, (y + rh) as f32 / fh));
+        y += rh;
+    }
+    PanelGrid {
+        columns: panel.columns,
+        margin_u: look.margin as f32 / fw,
+        col_w_u: CELL_W as f32 / fw,
+        rows,
+    }
+}
+
+fn record_middle_layout(output: (u32, u32), pic: (u32, u32), grid: Option<PanelGrid>) {
+    if output.0 == 0 || output.1 == 0 || pic.0 > output.0 || pic.1 > output.1 {
+        return;
+    }
+    let x = (output.0 - pic.0) / 2;
+    let y = (output.1 - pic.1) / 2;
+    let ow = output.0 as f32;
+    let oh = output.1 as f32;
+    *MIDDLE_LAYOUT.lock().unwrap_or_else(|e| e.into_inner()) = Some(MiddleLayout {
+        rect: [
+            x as f32 / ow,
+            y as f32 / oh,
+            (x + pic.0) as f32 / ow,
+            (y + pic.1) as f32 / oh,
+        ],
+        grid,
+    });
+}
+
 /// Shows no panel in the middle from the next present on.
 pub fn hide() {
+    *MIDDLE_LAYOUT.lock().unwrap_or_else(|e| e.into_inner()) = None;
     take_away(Place::Middle);
 }
 
@@ -626,6 +693,10 @@ fn picture(
     match panel {
         Content::Panel(panel) => {
             let (picture, inset) = draw(&panel)?;
+            if place == Place::Middle {
+                let grid = compute_panel_grid(&panel, &Look::menu(1));
+                record_middle_layout(output, (picture.width, picture.height), Some(grid));
+            }
             Some((number, picture, inset))
         }
         Content::Painted(paint) => {
@@ -640,7 +711,11 @@ fn picture(
                 Vec::new()
             };
             let picture = Picture { width, height, pixels: rgb, rgba: Some(pixels) };
-            Some((number, squeeze(picture, squeeze_by.0, squeeze_by.1), 0))
+            let squeezed = squeeze(picture, squeeze_by.0, squeeze_by.1);
+            if place == Place::Middle {
+                record_middle_layout(output, (squeezed.width, squeezed.height), None);
+            }
+            Some((number, squeezed, 0))
         }
     }
 }
