@@ -4279,6 +4279,9 @@ mod tests {
             assert_eq!(fly(&b, &held, 0), (0, 0.0, 1.0, 0.0, -1.0));
             assert_eq!(ijkl_right_stick(&held, true, &b.flight), (0.0, 0.0));
         }
+        // Helicopter: climb and pitch forward together, without mouse input.
+        assert_eq!(fly(&b, &[ks(b'W'), ks(b'I')], 0), (0, 0.0, 1.0, 0.0, 1.0));
+        assert_eq!(fly(&b, &[ks(b'S'), ks(b'I')], 0), (0, 1.0, 0.0, 0.0, 1.0));
         // Space / Num0 fire (RB), it does not jump / handbrake (A).
         for vk in [0x20, 0x60] {
             assert_eq!(fly(&b, &[ks(vk)], 0).0, RIGHT_SHOULDER);
