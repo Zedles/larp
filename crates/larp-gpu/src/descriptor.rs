@@ -2140,7 +2140,7 @@ mod tests {
     }
 
     fn kept(views: &Views, n: u64) -> bool {
-        views.index.contains_key(&ownerless(n))
+        views.index.get(view_hash(&ownerless(n)), &ownerless(n), &views.list).is_some()
     }
 
     #[test]
