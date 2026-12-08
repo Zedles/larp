@@ -5659,7 +5659,7 @@ impl Drop for HeapPassWalk {
 
 #[cfg(test)]
 mod heap_pass_tests {
-    use super::{HeapPassWalk, in_heap_pass, name_for_next_pass};
+    use super::{HeapPassWalk, in_heap_pass, is_buffer_slot_set, name_for_next_pass, null_fill_block_size, null_fill_count};
     use std::sync::Mutex;
 
     #[test]

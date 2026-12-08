@@ -603,7 +603,7 @@ pub(super) fn effect(f: &Func) -> Effect {
 impl Module {
     /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
     pub(crate) fn optimise(&mut self, passes: u32) {
-        let effects = (passes & (FOLD | REUSE | FACTS | LOADS | FIXED | DEAD) != 0)
+        let mut effects = (passes & (FOLD | REUSE | FACTS | LOADS | FIXED | DEAD) != 0)
             .then(|| self.effects());
         let mut dead_clean = false;
         if passes & (FOLD | REUSE | FACTS | LOADS | FIXED) != 0 {
@@ -644,8 +644,13 @@ impl Module {
             }
         }
         if passes & COALESCE != 0 && self.coalesce_raw_loads() {
+            dead_clean = false;
+            if effects.is_some() {
+                effects = Some(self.effects());
+            }
             if passes & (FOLD | REUSE | FACTS | LOADS | FIXED) != 0 {
-                self.merge(passes);
+                let effects = effects.as_deref().expect("effects computed");
+                self.merge(passes, effects);
             }
         }
         if passes & DEAD != 0 {
@@ -3154,6 +3159,7 @@ impl Module {
             _ => return None,
         };
         self.rewrite(i, op, changed)
+    }
 
     /// Whether a `dx.op.*` name and arguments represent a pure value-only math
     /// intrinsic safe to execute speculatively (never accesses descriptors,
@@ -4097,6 +4103,14 @@ impl Module {
     /// Keeps the instructions with an effect, the branch conditions, and what
     /// they read, transitively; empties unreachable blocks and returns
     /// reachability (leaving function/table cleanup to [`Self::optimise`]).
+    #[cfg(test)]
+    fn drop_dead(&mut self) {
+        let effects = self.effects();
+        self.drop_dead_insts(&effects);
+        self.drop_unused_functions();
+        self.drop_unused_tables();
+    }
+
     fn drop_dead_insts(&mut self, effects: &[Effect]) -> Vec<bool> {
         let reached = self.reached();
         let mut live = vec![false; self.insts.len()];

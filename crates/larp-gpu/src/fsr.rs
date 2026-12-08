@@ -455,6 +455,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
             after: 0,
         }; RESOURCE_COUNT];
         let mut count = 0;
+        let mut moved_mask = 0u8;
         for (i, &resource) in named.iter().enumerate() {
             if !resource.is_null()
                 && crate::resource::host_copy(resource).is_some()
@@ -466,6 +467,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                     before: legacy_state(title.resources[i].state),
                     after: legacy_state(needs(i)),
                 };
+                moved_mask |= 1u8 << i;
                 count += 1;
             }
         }
@@ -483,7 +485,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
             d.header.next = std::ptr::null_mut();
             d.command_list = list.list.as_raw();
             for (i, resource) in d.resources.iter_mut().enumerate() {
-                let stated = if moved.iter().any(|m| m.0 == i) { needs(i) } else { title.resources[i].state };
+                let stated = if moved_mask & (1u8 << i) != 0 { needs(i) } else { title.resources[i].state };
                 *resource = match host[i] {
                     Some(h) => ffx::resource(h, stated),
                     None => ffx::Resource::NONE,
