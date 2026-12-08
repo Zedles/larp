@@ -226,6 +226,21 @@ fn plan_bounds(sums: &[Summary]) -> Vec<usize> {
     bounds
 }
 
+/// Whether group-wise submission splitting (`LARP_SENDPREP`) is enabled.
+/// Opt-in (default OFF): per-submission step scanning and splitting title
+/// submissions adds CPU overhead and extra COPY-queue fence waits on desktop
+/// builds when submissions already overlap cleanly.
+pub(crate) fn enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = larp_core::switch::on("LARP_SENDPREP");
+        if on {
+            tracing::info!("sendprep: group-wise submission splitting enabled (LARP_SENDPREP=1)");
+        }
+        on
+    })
+}
+
 /// Splits `lists` into safe closed groups when worthwhile and sends each group
 /// atomically under a single `host.submitted` lock hold via `execute_late_locked`.
 pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) {

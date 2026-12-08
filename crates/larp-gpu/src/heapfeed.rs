@@ -358,6 +358,15 @@ fn can_coalesce_span(
     }
 }
 
+/// Whether staging pad/gap filling (`LARP_HEAPFEED_GAP_FILL`, default ON) is
+/// enabled for coalescing nearby fed-heap copies. Set to `0`/`off` for A/B
+/// measurement of copy-queue bandwidth vs copy count.
+#[inline]
+fn gap_fill_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    crate::perf_flags::env_bool(&ON, "LARP_HEAPFEED_GAP_FILL", "fed-heap staging pad/gap fill")
+}
+
 /// The most bytes between two copies that are filled to make them one
 /// ([`gap_fillable`]).
 const GAP_MOST: usize = 4096;
@@ -495,12 +504,13 @@ impl Feed {
     /// made, and nothing was taken or queued.
     fn queue(&mut self, start: usize, end: usize, from: usize, to: usize, made: &mut Option<Made>) -> Result<(), Want> {
         let len = (to - from) as u64;
+        let fill = gap_fill_enabled();
         // The gap before this copy is cut first, so that its upload and its
         // destination both continue the copy queued before it: kept only if
         // the announced piece's cut then joins it ([`gap_joins`]) and it
         // continues that copy ([`gap_continues`]).
         let mut gap: Option<(usize, Piece)> = None;
-        if let Some(last) = self.queued.last() {
+        if fill && let Some(last) = self.queued.last() {
             let last_end = start + last.at as usize + last.len as usize;
             if let Some(gap_len) =
                 gap_to_cut(made.is_some(), last.arena, last_end, from, len, start, end, &self.cards_own)
@@ -535,7 +545,7 @@ impl Feed {
         }
         // The cut's pad, filled with the title's bytes there when it may be
         // (it makes the copy after it coalesce).
-        let pad = if arena.is_some() { pad_fillable(len, to, end, &self.cards_own) } else { None };
+        let pad = if fill && arena.is_some() { pad_fillable(len, to, end, &self.cards_own) } else { None };
         self.queue_piece(start, from, to, pad, buffer, offset, data, arena);
         Ok(())
     }

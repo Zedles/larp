@@ -103,8 +103,10 @@ fn lock(pooled: &Pooled) -> std::sync::MutexGuard<'_, State> {
 
 /// Maximum reset command allocators kept warm per kind (`DIRECT` / `COPY`)
 /// so bursts do not retain hundreds of heavyweight native command heaps in RAM
-/// for the rest of the session.
-const MAX_FREE_ALLOCATORS: usize = 32;
+/// for the rest of the session, while keeping enough headroom for 16+ thread
+/// CPUs with multiple frames in flight without per-frame CreateCommandAllocator
+/// churn.
+const MAX_FREE_ALLOCATORS: usize = 128;
 
 /// Allocators reset, with no list recorded from them, by kind.
 static FREE: Mutex<[Vec<Arc<Pooled>>; 2]> = Mutex::new([Vec::new(), Vec::new()]);
