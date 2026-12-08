@@ -97,7 +97,8 @@ pub(crate) struct Parts<'a> {
 
 enum Stop {
     /// A phi whose incoming value has no DXIL form was read: redo with it missing.
-    Retry(Value, Why),
+    /// One or more phis could not be filled and must be lowered as missing on retry.
+    Retry(Vec<(Value, Why)>),
     /// Branches a stripped form left out (by block) with a meeting of the group behind
     /// them: redo with the whole group asked there whether a lane is left ([`Lower::gone`]);
     /// and those behind which lanes may not leave loops on their own ([`Lower::exit`]);
@@ -107,8 +108,16 @@ enum Stop {
     Fail(ShaderError),
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Number of `Stop::Retry` restarts in the last `lower()` call on this thread.
+    static RETRY_ROUNDS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
 pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
     let _zone = larp_tracy::zone!("shader: lower");
+    #[cfg(test)]
+    RETRY_ROUNDS.set(0);
     let fixed = Fixed::new(parts);
     let mut bad = HashMap::new();
     let (mut ask, mut together, mut wavewise) = (HashSet::new(), HashSet::new(), HashSet::new());
@@ -117,8 +126,16 @@ pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
         LIVE_QUADS.set([0; 2]);
         match Lower::new(parts, &fixed, &bad, &ask, &together, &wavewise).run() {
             Ok(l) => return Ok(l),
-            Err(Stop::Retry(v, why)) => {
-                if bad.insert(v, why).is_some() {
+            Err(Stop::Retry(items)) => {
+                #[cfg(test)]
+                RETRY_ROUNDS.set(RETRY_ROUNDS.get() + 1);
+                let mut added = false;
+                for (v, why) in items {
+                    if bad.insert(v, why).is_none() {
+                        added = true;
+                    }
+                }
+                if !added {
                     return Err(ShaderError::Unsupported {
                         offset: 0,
                         what: "a phi that does not settle",
@@ -15286,8 +15303,13 @@ impl<'a> Lower<'a> {
         // edge taken for dead may be live.
         if marked.is_some_and(|n| n != self.read_phis.len()) {
             let live = self.live_edges();
-            if let Some(&(v, _, why)) = zeroed.iter().find(|z| live.contains(&(z.0, z.1))) {
-                return Err(Stop::Retry(v, why));
+            let items: Vec<(Value, Why)> = zeroed
+                .iter()
+                .filter(|z| live.contains(&(z.0, z.1)))
+                .map(|&(v, _, why)| (v, why))
+                .collect();
+            if !items.is_empty() {
+                return Err(Stop::Retry(items));
             }
         }
         for (phi, incoming) in std::mem::take(&mut self.counters).into_values() {
@@ -15353,6 +15375,7 @@ impl<'a> Lower<'a> {
         // is never read.
         let live = self.live_edges();
         marked.get_or_insert(self.read_phis.len());
+        let mut retries: Vec<(Value, Why)> = Vec::new();
         for (v, b, i) in std::mem::take(&mut self.data_phis) {
             let phi = &p.blocks[b].phis[i];
             let bit = phi.reg == Reg::Scc;
@@ -15368,6 +15391,7 @@ impl<'a> Lower<'a> {
                     .iter()
                     .any(|a| matches!(self.vals.get(a), Some(Val::I32(_))));
             let mut incoming = Vec::new();
+            let mut retry_why: Option<Why> = None;
             for (n, &q) in p.blocks[b].preds.iter().enumerate() {
                 let Some(qb) = self.tail[q] else { continue };
                 let qb = self.edges.get(&(q, b)).copied().unwrap_or(qb);
@@ -15401,7 +15425,10 @@ impl<'a> Lower<'a> {
                     {
                         match self.mask_dword(arg) {
                             Ok(x) => x,
-                            Err(why) => return Err(Stop::Retry(phi.value, why)),
+                            Err(why) => {
+                                retry_why = Some(why);
+                                break;
+                            }
                         }
                     }
                     // SCC of a mask operation ("some lane is left") joined with a scalar test:
@@ -15423,21 +15450,28 @@ impl<'a> Lower<'a> {
                             for &other in p.blocks[b].preds.iter().filter(|&&o| o != q) {
                                 need(other);
                             }
-                            return Err(Stop::Retry(phi.value, LANE_MASK));
+                            retry_why = Some(LANE_MASK);
+                            break;
                         }
                         match self.scc_some(arg) {
                             Ok(x) => x,
-                            Err(why) => return Err(Stop::Retry(phi.value, why)),
+                            Err(why) => {
+                                retry_why = Some(why);
+                                break;
+                            }
                         }
                     }
                     (Some(Val::Bit(_)), false) if read => {
-                        return Err(Stop::Retry(phi.value, "an SCC joined with SGPR values"));
+                        retry_why = Some("an SCC joined with SGPR values");
+                        break;
                     }
                     (Some(Val::Missing(why)), _) if read => {
-                        return Err(Stop::Retry(phi.value, why));
+                        retry_why = Some(why);
+                        break;
                     }
                     _ if read => {
-                        return Err(Stop::Retry(phi.value, "a join of mismatched values"));
+                        retry_why = Some("a join of mismatched values");
+                        break;
                     }
                     (val, _) => {
                         zeroed.push((
@@ -15458,7 +15492,15 @@ impl<'a> Lower<'a> {
                 };
                 incoming.push((x, qb));
             }
+            if let Some(why) = retry_why {
+                self.vals.insert(phi.value, Val::Missing(why));
+                retries.push((phi.value, why));
+                continue;
+            }
             self.s.m.set_phi(v, incoming);
+        }
+        if !retries.is_empty() {
+            return Err(Stop::Retry(retries));
         }
         for (v, b, i) in std::mem::take(&mut self.free_phis) {
             let phi = &p.blocks[b].phis[i];
@@ -16243,5 +16285,78 @@ mod walked_tests {
         // no condition: new once, then every walk from that join is old
         assert!(walked.first(Value(1), &[]));
         assert!(!walked.first(Value(1), &[(0, false)]));
+    }
+
+    #[test]
+    fn batch_phi_retries_settles_multiple_bad_phis_in_one_round() {
+        use crate::ir;
+        use crate::native::{ComputeIo, HwStage, NativeProgram, RootParam, RootType, StageIo};
+        use crate::{io, resource, structure};
+
+        // SOPC: s_cmp_eq_u32 s0, 0  (op=0, ssrc0=0, ssrc1=128)
+        let s_cmp_eq_u32 = |a: u32, b: u32| (0b1011_1111_0u32 << 23) | (0 << 16) | (b << 8) | a;
+        // SOPP: op in bits 22..16, simm16 in bits 15..0
+        let sopp = |op: u32, simm: i16| (0b1011_1111_1u32 << 23) | (op << 16) | (simm as u16 as u32);
+        // SOP1: s_mov_b32 sd, ssrc0 (op=3)
+        let s_mov_b32 = |sd: u32, src: u32| (0b1011_1110_1u32 << 23) | (sd << 16) | (3 << 8) | src;
+        // SOP2: s_add_u32 sd, ssrc0, ssrc1 (op=0)
+        let s_add_u32 = |sd: u32, a: u32, b: u32| (0b10u32 << 30) | (0 << 23) | (sd << 16) | (b << 8) | a;
+        // SOP1: s_mov_b32 s4, scc (253) — joins an SCC bit with an SGPR integer so fill_round
+        // triggers Stop::Retry on all three independent phis (s4, s5, s6).
+        let words: Vec<u32> = vec![
+            s_cmp_eq_u32(0, 128), // 0: s_cmp_eq_u32 s0, 0
+            sopp(4, 4),           // 1: s_cbranch_scc0 +4 -> word 6
+            s_mov_b32(4, 129),    // 2: s_mov_b32 s4, 1
+            s_mov_b32(5, 130),    // 3: s_mov_b32 s5, 2
+            s_mov_b32(6, 131),    // 4: s_mov_b32 s6, 3
+            sopp(2, 3),           // 5: s_branch +3 -> word 9
+            s_mov_b32(4, 253),    // 6: s_mov_b32 s4, scc
+            s_mov_b32(5, 253),    // 7: s_mov_b32 s5, scc
+            s_mov_b32(6, 253),    // 8: s_mov_b32 s6, scc
+            s_add_u32(7, 4, 5),   // 9: read s4 and s5 at merge
+            s_add_u32(8, 6, 129), // 10: read s6 at merge
+            sopp(1, 0),           // 11: s_endpgm
+        ];
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 4,
+            layout: vec![RootParam {
+                root: RootType::Constants,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 0,
+                slot: 0,
+            }],
+            used: Vec::new(),
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 0,
+                threads: [1, 1, 1],
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st))
+            .expect("resource::track");
+        let stage_io = io::raise(&p, &native).expect("io::raise");
+        let res = super::lower(&super::Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &stage_io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+        });
+        assert!(res.is_ok(), "lower should succeed once dead mismatched phis settle: {:?}", res.err());
+        assert_eq!(
+            super::RETRY_ROUNDS.get(),
+            1,
+            "all three bad phis should be batched into a single retry round"
+        );
     }
 }
