@@ -128,6 +128,10 @@ pub(crate) struct Host {
     /// `D3D12_BARRIER_TYPE_GLOBAL` enhanced barrier, resolved per adapter/Host
     /// (`false` on AMD `0x1002` by default, overrideable via `LARP_COPY_ENHANCED_BARRIER`).
     copy_enhanced_barrier: bool,
+    /// Cached 1x1 mid-grey stand-in texture for plain 2D SRV slots waiting on
+    /// upload or unmade; created at startup in `NEUTRAL_SHADER_READ`.
+    neutral: OnceLock<ID3D12Resource>,
+    neutral_init: Mutex<()>, 
 }
 
 // SAFETY: D3D12 devices, queues, fences and descriptor heaps are
@@ -3291,6 +3295,18 @@ fn create() -> windows::core::Result<Host> {
             amd = (vendor_id == AMD_VENDOR_ID),
             "copy queue: single-list enhanced barrier batching"
         );
+        let neutral = OnceLock::new();
+        match make_neutral_texture(&device, &queue) {
+            Ok(tex) => {
+                let _ = neutral.set(tex);
+            }
+            Err(e) => {
+                tracing::warn!(
+                    error = %e,
+                    "neutral stand-in texture: startup creation failed; falling back to null views and will retry"
+                );
+            }
+        }
         tracing::info!("host device: D3D12 device made");
         Ok(Host {
             device,
@@ -3316,6 +3332,8 @@ fn create() -> windows::core::Result<Host> {
             pix_queue_events: [Mutex::default(), Mutex::default()],
             adapter,
             copy_enhanced_barrier,
+            neutral,
+            neutral_init: Mutex::new(()),
         })
     }
 }
@@ -14891,6 +14909,31 @@ impl Host {
         }
     }
 
+    /// The 1x1 mid-grey stand-in texture for plain 2D SRV slots that are
+    /// unmade or waiting for upload. Created at startup on the direct queue
+    /// in `PIXEL_SHADER_RESOURCE | NON_PIXEL_SHADER_RESOURCE`; if startup
+    /// failed transiently, retries on demand rather than permanently caching
+    /// `None`.
+    pub(crate) fn neutral_texture(&self) -> Option<&ID3D12Resource> {
+        if let Some(tex) = self.neutral.get() {
+            return Some(tex);
+        }
+        let _guard = self.neutral_init.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(tex) = self.neutral.get() {
+            return Some(tex);
+        }
+        match make_neutral_texture(&self.device, &self.queues[crate::queues::GRAPHICS]) {
+            Ok(tex) => {
+                let _ = self.neutral.set(tex);
+                self.neutral.get()
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "neutral stand-in texture: retry creation failed");
+                None
+            }
+        }
+    }
+
     /// A buffer in the upload heap, mapped for writing, counted in `pool`
     /// (`crate::hostmem`).
     #[track_caller]
@@ -18839,6 +18882,110 @@ fn in_flight(history: &[D3D12_AUTO_BREADCRUMB_OP], markers: &[(u32, String)], do
         text.push_str(&format!("; command {i} (op {}): {marker}", op.0));
     }
     text
+}
+
+/// Shader-read state in which [`make_neutral_texture`] leaves the 1x1 stand-in.
+pub(crate) const NEUTRAL_SHADER_READ: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATES(
+    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0 | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0,
+);
+
+/// Creates the 1x1 `R8G8B8A8_UNORM` mid-grey (`0x80`) stand-in texture on
+/// `device`, uploads its single texel via a `DIRECT` command list on
+/// `direct_queue`, explicitly transitions it from `COPY_DEST` to
+/// [`NEUTRAL_SHADER_READ`], and waits for the fence before returning.
+pub(crate) fn make_neutral_texture(
+    device: &ID3D12Device,
+    direct_queue: &ID3D12CommandQueue,
+) -> windows::core::Result<ID3D12Resource> {
+    // SAFETY: plain D3D12 resource/upload creation and synchronous direct-queue
+    // copy + transition; `from` and `made` stay alive until the fence finishes.
+    unsafe {
+        let mut made: Option<ID3D12Resource> = None;
+        device.CreateCommittedResource(
+            &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+            D3D12_HEAP_FLAG_NONE,
+            &D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: 1,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                ..Default::default()
+            },
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            None,
+            &mut made,
+        )?;
+        let made = made.ok_or_else(windows::core::Error::empty)?;
+
+        let mut from: Option<ID3D12Resource> = None;
+        device.CreateCommittedResource(
+            &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() },
+            D3D12_HEAP_FLAG_NONE,
+            &D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: 256,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: DXGI_FORMAT_UNKNOWN,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                ..Default::default()
+            },
+            D3D12_RESOURCE_STATE_GENERIC_READ,
+            None,
+            &mut from,
+        )?;
+        let from = from.ok_or_else(windows::core::Error::empty)?;
+        let mut data = std::ptr::null_mut();
+        from.Map(0, None, Some(&mut data))?;
+        std::ptr::write_bytes(data.cast::<u8>(), 0x80, 256);
+        from.Unmap(0, None);
+
+        let allocator: ID3D12CommandAllocator =
+            device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
+        let list: ID3D12GraphicsCommandList =
+            device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
+
+        let to = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: std::mem::ManuallyDrop::new(Some(made.clone())),
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+        };
+        let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+            Offset: 0,
+            Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                Width: 1,
+                Height: 1,
+                Depth: 1,
+                RowPitch: 256,
+            },
+        };
+        let source = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: std::mem::ManuallyDrop::new(Some(from.clone())),
+            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
+        };
+        list.CopyTextureRegion(&to, 0, 0, 0, &source, None);
+        let _ = std::mem::ManuallyDrop::into_inner(to.pResource);
+        let _ = std::mem::ManuallyDrop::into_inner(source.pResource);
+        list.ResourceBarrier(&[transition(
+            &made,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            NEUTRAL_SHADER_READ,
+        )]);
+        list.Close()?;
+
+        let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
+        direct_queue.ExecuteCommandLists(&[Some(Interface::cast(&list)?)]);
+        direct_queue.Signal(&fence, 1)?;
+        fence.SetEventOnCompletion(1, HANDLE::default())?;
+        Ok(made)
+    }
 }
 
 pub(crate) fn transition(
