@@ -684,6 +684,7 @@ plain! {
     TOPOLOGY topology = state::topology, (v: u32);
     STENCIL_REF stencil_ref = state::stencil_ref, (v: u32);
     DEPTH_BOUNDS depth_bounds = state::depth_bounds, (min: f32, max: f32);
+    SHADING_RATE_IMAGE shading_rate_image = state::shading_rate_image, (image: This);
     QUAD_MASK quad_mask = state::quad_mask, (mask: u64);
     COMPUTE_CONSTANT compute_constant = state::compute_constant, (slot: u32, value: u32, offset: u32);
     GRAPHICS_CONSTANT graphics_constant = state::graphics_constant, (slot: u32, value: u32, offset: u32);
@@ -735,6 +736,7 @@ const CLEAR_DSV: u64 = after(15);
 const COPY_TEXTURE: u64 = after(16);
 const TABLE: u64 = after(17);
 const ROOT_VIEW: u64 = after(18);
+const SHADING_RATE: u64 = after(19);
 // after(19) .. after(21): UAV clears and discards, recorded where the list has them (not in this line:
 // its list table leaves those methods unimplemented, so they are not written down).
 
@@ -898,6 +900,14 @@ extern "system" fn scissors(this: This, count: u32, items: *const RECT) {
 extern "system" fn blend_factor(this: This, factor: *const [f32; 4]) {
     let given = !factor.is_null();
     front(this).put_with(BLEND_FACTOR, &[u64::from(given)], &[bytes_of(factor, usize::from(given))]);
+}
+extern "system" fn shading_rate(this: This, base_rate: u32, combiners: *const [u32; 2]) {
+    let given = !combiners.is_null();
+    front(this).put_with(
+        SHADING_RATE,
+        &[u64::from(base_rate) | u64::from(given) << 32],
+        &[bytes_of(combiners, usize::from(given))],
+    );
 }
 extern "system" fn heaps(this: This, count: u32, items: *const This) {
     let count = if items.is_null() { 0 } else { count };
@@ -1119,6 +1129,7 @@ fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) 
             VIEWPORTS => state::viewports(list, n as u32, at(w, 1, n)),
             SCISSORS => state::scissors(list, n as u32, at(w, 1, n)),
             BLEND_FACTOR => state::blend_factor(list, at(w, 1, n)),
+            SHADING_RATE => state::shading_rate(list, w[0] as u32, at(w, 1, (w[0] >> 32) as usize)),
             HEAPS => state::heaps(list, n as u32, at(w, 1, n)),
             COMPUTE_CONSTANTS => {
                 state::compute_constants(list, w[0] as u32, w[1] as u32, at(w, 2, w[1] as usize), (w[0] >> 32) as u32)
@@ -1203,7 +1214,7 @@ pub(super) const fn table(newer: bool) -> [*const (); 160] {
     f
 }
 
-const MINE: [(usize, *const ()); 56] = [
+const MINE: [(usize, *const ()); 57] = [
     (9, list_close as *const ()),
     (10, list_reset as *const ()),
     (12, draw as *const ()),
@@ -1252,6 +1263,8 @@ const MINE: [(usize, *const ()); 56] = [
     (83, copy_texture_region_x as *const ()),
     (84, copy_resource_x as *const ()),
     (98, dispatch_mesh_x as *const ()),
+    (124, shading_rate as *const ()),
+    (125, shading_rate_image as *const ()),
     (127, dispatch_mesh as *const ()),
     (129, sync_cache as *const ()),
     (130, sync_wait as *const ()),
@@ -1261,7 +1274,6 @@ const MINE: [(usize, *const ()); 56] = [
     (33, super::ignored_state as *const ()),
     (34, super::ignored_state as *const ()),
     (73, super::ignored_state as *const ()),
-    (124, super::ignored_state as *const ()),
 ];
 
 #[cfg(test)]
