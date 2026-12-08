@@ -488,8 +488,8 @@ fn exe_hash() -> io::Result<[u8; 32]> {
     Ok(*hash.finalize().as_bytes())
 }
 
-/// The loaded module `name`: its path, size and modification time, or that
-/// it is not loaded.
+/// The loaded module `name`: its path and the bytes of its file, or that it
+/// is not loaded.
 fn module(name: &str) -> Vec<u8> {
     use std::os::windows::ffi::OsStringExt;
     use windows_sys::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW};
@@ -513,15 +513,26 @@ fn module(name: &str) -> Vec<u8> {
     let path = PathBuf::from(OsString::from_wide(path));
     out.extend_from_slice(b": ");
     out.extend_from_slice(path.as_os_str().as_encoded_bytes());
-    match std::fs::metadata(&path) {
-        Ok(meta) => {
-            out.extend_from_slice(&meta.len().to_le_bytes());
-            let time = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
-            out.extend_from_slice(&time.map_or(0, |t| t.as_nanos()).to_le_bytes());
+    match module_bytes(&path) {
+        Ok(identity) => {
+            out.push(1);
+            out.extend_from_slice(&identity);
         }
-        Err(e) => out.extend_from_slice(format!(" unreadable {:?}", e.kind()).as_bytes()),
+        Err(e) => {
+            out.push(0);
+            out.extend_from_slice(format!(" unreadable {:?}", e.kind()).as_bytes());
+        }
     }
     out
+}
+
+/// The bytes of the file at `path`, hashed: a replaced module changes this
+/// even when its size and modification time are put back.
+fn module_bytes(path: &Path) -> std::io::Result<[u8; 32]> {
+    let mut file = File::open(path)?;
+    let mut hash = blake3::Hasher::new();
+    hash.update_reader(&mut file)?;
+    Ok(*hash.finalize().as_bytes())
 }
 
 /// Whether the variable `key` may change what a pipeline is described as.
@@ -559,6 +570,34 @@ mod tests {
             modules: [b"d3d12.dll: C:/w/d3d12.dll".to_vec(), b"D3D12Core.dll: not loaded".to_vec()],
             env: vec![(b"LARP_X".to_vec(), b"1".to_vec())],
         }
+    }
+
+    #[test]
+    fn a_module_is_identified_by_its_bytes() {
+        // A replaced module with the same size and time must change this.
+        let dir = std::env::temp_dir().join(format!("larp-module-bytes-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("module.dll");
+        std::fs::write(&path, b"abcd").unwrap();
+        let first = module_bytes(&path).unwrap();
+        let before = std::fs::metadata(&path).unwrap();
+        std::fs::write(&path, b"abce").unwrap();
+        // The point of the test: the bytes change, the size and the time do
+        // not, so the old path/size/mtime identity would not see it.
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(before.modified().unwrap())
+            .unwrap();
+        let after = std::fs::metadata(&path).unwrap();
+        assert_eq!(after.len(), before.len());
+        assert_eq!(after.modified().unwrap(), before.modified().unwrap());
+        let second = module_bytes(&path).unwrap();
+        assert_ne!(first, second);
+        std::fs::write(&path, b"abcd").unwrap();
+        assert_eq!(first, module_bytes(&path).unwrap());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

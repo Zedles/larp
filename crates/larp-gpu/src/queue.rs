@@ -316,8 +316,9 @@ fn submit_cut(this: This, lists: &[This]) {
         // Sent to the card and not waited for: their host sides are taken
         // from the title's lists (which it may reset before they have run)
         // and come back, with their tables' slots, when they are settled.
-        let (taken, order) = crate::list::detach(&lists[..first]);
-        host.execute_late(taken, order, crate::queues::for_kind(queue(this).kind), [0; 2]);
+        // Large submissions are split into closed groups (`sendprep`) so the
+        // GPU starts executing earlier groups while later groups prepare.
+        crate::host::sendprep::execute(host, &lists[..first], crate::queues::for_kind(queue(this).kind));
     } else if first > 0 {
         let now: Vec<_> = lists[..first]
             .iter()
@@ -1258,7 +1259,7 @@ extern "system" fn present(
         && !plane.resources.is_null()
         // SAFETY: the plane lists `count` resources.
         && let resource = unsafe { *plane.resources }
-        && let Some((texture, _)) = crate::resource::host_side(resource)
+        && let Some(texture) = crate::resource::host_copy(resource)
         && let Some(host) = crate::host::host()
     {
         #[cfg(feature = "diagnostics")]

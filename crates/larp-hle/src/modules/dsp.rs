@@ -55,17 +55,30 @@ fn reverb_enabled() -> bool {
     *ENABLED.get_or_init(|| {
         let enabled = reverb_enabled_value(std::env::var("LARP_DSP_REVERB").ok().as_deref());
         if !enabled {
-            tracing::info!("audio DSP: CPU convolution reverb disabled; passing dry input through");
+            tracing::info!("audio DSP: CPU convolution reverb disabled; reverb streams output silence");
         }
         enabled
     })
 }
 
-/// Dry bypass for a convolution stream, preserving the DSP command's gain ramp.
-fn dry_passthrough(input: &[f32], output: &mut [f32], gains: [f32; 2]) {
-    let gain_step = (gains[1] - gains[0]) / (BLOCK_SIZE as f32);
-    for i in 0..BLOCK_SIZE {
-        output[i] = input[i] * (gains[0] + gain_step * i as f32);
+/// One block of a convolution stream: the reverb, or silence with
+/// `LARP_DSP_REVERB` off. The stream is the reverb's return: the title's
+/// impulse responses have no unity direct tap (at most 0.04 of the input at
+/// t = 0, and half of them start 45-250 ms in), so its dry signal reaches the
+/// mix by another path, and a copy of the input here would add it a second
+/// time. Off mutes the whole return, its small onset included; the
+/// separately mixed dry path is unaffected.
+fn convolve(
+    conv: &mut ConvolutionState,
+    enabled: bool,
+    input: &[f32],
+    output: &mut [f32],
+    gains: [f32; 2],
+) {
+    if enabled {
+        conv.process(input, output, gains);
+    } else {
+        output[..BLOCK_SIZE].fill(0.0);
     }
 }
 
@@ -258,11 +271,7 @@ pub extern "system" fn XDspSubmitCommand(
                     std::slice::from_raw_parts_mut(command.output, BLOCK_SIZE),
                 )
             };
-            if reverb_enabled() {
-                conv.process(input, output, command.gains);
-            } else {
-                dry_passthrough(input, output, command.gains);
-            }
+            convolve(conv, reverb_enabled(), input, output, command.gains);
         } else {
             let samples = (stream.frames * stream.channels) as usize;
             // SAFETY: the title's output buffer holds one block of the stream.
@@ -332,12 +341,19 @@ mod tests {
     }
 
     #[test]
-    fn dry_bypass_preserves_input_and_gain_ramp() {
+    fn reverb_off_outputs_silence_not_the_dry_input() {
+        let mut ir = vec![0.0f32; FFT_SIZE];
+        ir[0] = 1.0;
+        let desc = test_desc(CONVOLUTION, BLOCK_SIZE as u32, 1, &ir);
         let input = vec![1.0f32; BLOCK_SIZE];
-        let mut output = vec![0.0f32; BLOCK_SIZE];
-        dry_passthrough(&input, &mut output, [0.25, 0.75]);
-        assert!((output[0] - 0.25).abs() < 1e-6);
-        assert!((output[BLOCK_SIZE - 1] - (0.25 + 0.5 * 1023.0 / 1024.0)).abs() < 1e-6);
+        let mut output = vec![0.5f32; BLOCK_SIZE];
+        let mut on = ConvolutionState::from_desc(&desc).unwrap();
+        convolve(&mut on, true, &input, &mut output, [1.0, 1.0]);
+        assert!(output.iter().any(|v| v.abs() > 1e-3), "the reverb is on: wet output");
+        let mut off = ConvolutionState::from_desc(&desc).unwrap();
+        output.fill(0.5);
+        convolve(&mut off, false, &input, &mut output, [1.0, 1.0]);
+        assert!(output.iter().all(|&v| v == 0.0), "the reverb is off: silence, no dry copy");
     }
 
     #[test]

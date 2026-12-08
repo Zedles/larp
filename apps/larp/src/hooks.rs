@@ -2403,7 +2403,7 @@ pub fn settings(blake3_hex: &str, base: usize) {
     larp_hle::settings::hooked(m, live);
 }
 
-/// Holds the title's world LOD scale at the value the layer's `lod_scale`
+/// Holds the title's world LOD scale at the value the layer's `object_detail_distance`
 /// option asked for, in the image at `base`, if it is a build we have them
 /// for (`larp_game::hooks::LodScale`). The title's LOD start-up stores 1.0
 /// into it (+0x1df504d) and a subsystem init stores 0.0 (+0x5c7c855), and
@@ -2539,6 +2539,28 @@ pub fn first_person(blake3_hex: &str, base: usize) {
     } {
         Ok(()) => tracing::debug!("hook: the camera selector at title+{:#x} (first-person view, F7 or the menu)", f.rva),
         Err(e) => tracing::warn!("hook: the camera selector at title+{:#x} not placed: {e}; the first-person option does nothing", f.rva),
+    }
+}
+
+/// From SAS CNF LARP LAUNCHER 1.4.2 (SASKOMANDO, GPL-3.0, 3c3ed03):
+/// takes out the title's limit on the camera's turn between two frames,
+/// which made the motion vectors of fast turns far too short
+/// (`larp_game::hooks::Hooks::turn_limit`; `LARP_TURN_LIMIT=1` leaves it).
+/// Call before the title runs.
+pub fn turn_limit(blake3_hex: &str, base: usize) {
+    let Some(l) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.turn_limit) else {
+        tracing::warn!("hook: none for this build (turn limit): the motion vectors of fast turns stay short");
+        return;
+    };
+    if std::env::var_os("LARP_TURN_LIMIT").is_some_and(|v| v == "1") {
+        tracing::info!("hook: the title's limit on the camera's turn between frames is left (LARP_TURN_LIMIT)");
+        return;
+    }
+    // SAFETY: the table is for this exact image (its hash), mapped at `base`, and no title
+    // code runs yet; the bytes are checked before they are changed.
+    match unsafe { larp_loader::patch(base + l.rva, l.old, l.new) } {
+        Ok(()) => tracing::info!("hook: motion vectors follow the camera through fast turns (title+{:#x})", l.rva),
+        Err(e) => tracing::warn!("hook: the turn limit at title+{:#x} not patched: {e}; the motion vectors of fast turns stay short", l.rva),
     }
 }
 

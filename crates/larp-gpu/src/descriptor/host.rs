@@ -1386,11 +1386,14 @@ impl HostHeap {
             }
             buffers.remove(&index)
         };
+        // A slot the heap pass itself makes on this thread is one it is
+        // looking at now: it resolves the view it was given, so naming the
+        // slot for the next pass would only make that pass look at every
+        // slot of a whole walk a second time (measured: 70,149 of 72,800
+        // found the same, 60-180 ms of a frame). A title write on another
+        // thread names its slot as before.
         if was {
-            self.changed
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(index);
+            name_for_next_pass(&self.changed, index);
         }
     }
 
@@ -3623,17 +3626,17 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept
         }
         View::Sampler(words) => {
             // SAFETY: 13 words in the host's layout.
-            let desc = unsafe {
+            let desc = crate::mip_bias::adjust(unsafe {
                 std::ptr::from_ref(words)
                     .cast::<D3D12_SAMPLER_DESC>()
                     .read_unaligned()
-            };
+            });
             // SAFETY: a slot of our sampler heap.
             unsafe { device.CreateSampler(&desc, at) };
             Some((None, 0))
         }
         View::ConsoleSampler(words) => {
-            let desc = crate::sampler::console(words);
+            let desc = crate::mip_bias::adjust(crate::sampler::console(words));
             // SAFETY: a slot of our sampler heap.
             unsafe { device.CreateSampler(&desc, at) };
             Some((None, 0))
@@ -3828,13 +3831,13 @@ impl TextureSide {
                 let this = *resource as crate::object::This;
                 TextureSide {
                     cast: placed && !crate::resource::made_for_views(this),
-                    copy: crate::resource::host_side(this).map(|(copy, _)| copy),
+                    copy: crate::resource::host_copy(this),
                     twin: None,
                     alias: crate::resource::alias_of(this).map(|source| source as usize),
                 }
             }
-            View::Unordered(resource, ..) => match crate::resource::host_side(*resource as crate::object::This) {
-                Some((copy, twin)) => TextureSide { copy: Some(copy), twin, ..TextureSide::default() },
+            View::Unordered(resource, ..) => match crate::resource::host_side(*resource as crate::object::This, true) {
+                Some(made) => TextureSide { copy: Some(made.copy), twin: made.twin, ..TextureSide::default() },
                 None => TextureSide::default(),
             },
             _ => TextureSide::default(),
@@ -5262,5 +5265,81 @@ mod tests {
         // SAFETY: a valid slot of a live heap.
         unsafe { host.device.CreateShaderResourceView(None::<&ID3D12Resource>, None, heap.cpu(0)) };
         assert!(host.log_messages().is_some(), "the debug layer is not on: the test told nothing");
+    }
+}
+
+thread_local! {
+    /// Whether this thread is inside the heap pass's walk of slots
+    /// (`crate::draw`), see [`HostHeap::note_buffer`].
+    static IN_HEAP_PASS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether this thread is inside the heap pass's walk of slots.
+fn in_heap_pass() -> bool {
+    IN_HEAP_PASS.with(std::cell::Cell::get)
+}
+
+/// Names title slot `index` for the next heap pass
+/// ([`HostHeap::buffer_changes`]), unless this thread is the heap pass
+/// itself looking at the slot ([`HostHeap::note_buffer`] says why).
+fn name_for_next_pass(changed: &Mutex<std::collections::HashSet<u32>>, index: u32) {
+    if in_heap_pass() {
+        return;
+    }
+    changed.lock().unwrap_or_else(|e| e.into_inner()).insert(index);
+}
+
+/// Marks this thread as walking the heap pass's slots until dropped.
+pub(crate) struct HeapPassWalk;
+
+impl HeapPassWalk {
+    pub(crate) fn enter() -> Self {
+        IN_HEAP_PASS.with(|c| c.set(true));
+        Self
+    }
+}
+
+impl Drop for HeapPassWalk {
+    fn drop(&mut self) {
+        IN_HEAP_PASS.with(|c| c.set(false));
+    }
+}
+
+#[cfg(test)]
+mod heap_pass_tests {
+    use super::{HeapPassWalk, in_heap_pass, name_for_next_pass};
+    use std::sync::Mutex;
+
+    #[test]
+    fn the_heap_pass_walk_marks_its_own_thread_until_it_is_dropped() {
+        assert!(!in_heap_pass());
+        {
+            let _walk = HeapPassWalk::enter();
+            assert!(in_heap_pass());
+            // A title thread writing a slot meanwhile is not in the pass:
+            // its slot is still named for the next one.
+            let other = std::thread::spawn(in_heap_pass).join().unwrap();
+            assert!(!other);
+        }
+        assert!(!in_heap_pass());
+    }
+
+    #[test]
+    fn a_title_write_during_the_heap_pass_is_still_named_for_the_next_one() {
+        let changed = Mutex::default();
+        {
+            let _walk = HeapPassWalk::enter();
+            // The pass's own write of the slot it is looking at: not named.
+            name_for_next_pass(&changed, 7);
+            // A title thread writes another slot while the pass runs: named.
+            std::thread::scope(|s| {
+                s.spawn(|| name_for_next_pass(&changed, 9));
+            });
+        }
+        // After the pass, this thread's writes are named again.
+        name_for_next_pass(&changed, 11);
+        let mut named: Vec<u32> = changed.into_inner().unwrap().into_iter().collect();
+        named.sort_unstable();
+        assert_eq!(named, [9, 11]);
     }
 }

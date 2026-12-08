@@ -236,6 +236,29 @@ fn blobs_switch(value: Option<&str>) -> bool {
     !value.map(str::trim).is_some_and(|v| v == "0" || v.eq_ignore_ascii_case("off"))
 }
 
+/// Builds a byte slice from a raw blob pointer/length pair, returning empty on null/zero.
+///
+/// # Safety
+/// When `ptr` is non-null and `0 < len <= isize::MAX as usize`, `ptr` must point to `len`
+/// readable, initialized bytes valid for `'a`.
+unsafe fn raw_blob_bytes<'a>(ptr: *const u8, len: usize) -> &'a [u8] {
+    if ptr.is_null() || len == 0 || len > isize::MAX as usize {
+        &[]
+    } else {
+        // SAFETY: caller guarantees `ptr` is valid for `len` initialized bytes.
+        unsafe { std::slice::from_raw_parts(ptr, len) }
+    }
+}
+
+/// Extracts `blob`'s host bytes, returning empty when pointer or length is null/zero.
+///
+/// # Safety
+/// `blob` must be a live COM blob returned by `GetCachedBlob()`.
+unsafe fn blob_bytes(blob: &windows::Win32::Graphics::Direct3D::ID3DBlob) -> &[u8] {
+    // SAFETY: caller ensures `blob` is live; null/zero/oversize pointers yield an empty slice.
+    unsafe { raw_blob_bytes(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize()) }
+}
+
 /// Under vkd3d-proton, what it takes a cached blob by, as 16 hex digits:
 /// a hash of the blob header's version, vendor and device, its build, its
 /// shader interface key and the driver's cache UUID
@@ -266,8 +289,7 @@ fn vkd3d_host() -> Option<&'static str> {
         // SAFETY: a live pipeline; the header is copied out before the blob is let go.
         let header = unsafe { pso.GetCachedBlob() }.ok().and_then(|blob| {
             // SAFETY: the blob's own bytes, alive until it is released.
-            let bytes =
-                unsafe { std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize()) };
+            let bytes = unsafe { blob_bytes(&blob) };
             // Version, vendor, device (12 bytes), a checksum of the
             // contents (4), then build, interface key and UUID (32).
             (bytes.len() >= 48).then(|| [&bytes[..12], &bytes[16..48]].concat())
@@ -536,6 +558,41 @@ fn note_in_play(from_blob: bool, driver: Duration) {
     counts.add(driver);
 }
 
+/// If this thread is warming a non-compute pipeline (`unless_on_disk`) and its
+/// blob is already on disk or queued for the writer, records `name` as the last
+/// pipeline name for [`take_last_name`], marks it passed over, and returns
+/// `true`.
+///
+/// Lets [`super::host::HostPipeline::new`] bail out before looking up or
+/// creating a D3D12 root signature and building D3D12 PSO descriptors.
+/// (`super::make` increments [`PASSED_OVER`] once the pipeline is released.)
+pub(crate) fn skip_if_on_disk(name: &str) -> bool {
+    skip_if_all_on_disk_in(store(), &[name])
+}
+
+/// Like [`skip_if_on_disk`], but only skips when every blob in `names` is
+/// already on disk or queued for the writer (for rectangle pipelines that may
+/// fall back from their geometry-shader variant to the non-GS variant).
+/// Records `names[0]` (the primary variant) in [`take_last_name`] only when
+/// every required variant is present.
+pub(crate) fn skip_if_all_on_disk(names: &[&str]) -> bool {
+    skip_if_all_on_disk_in(store(), names)
+}
+
+fn skip_if_on_disk_in(store: Option<&Store>, name: &str) -> bool {
+    skip_if_all_on_disk_in(store, &[name])
+}
+
+fn skip_if_all_on_disk_in(store: Option<&Store>, names: &[&str]) -> bool {
+    let Some((&primary, _)) = names.split_first() else { return false };
+    if WARMING.get().0 && store.is_some_and(|store| names.iter().all(|name| store.on_disk(name))) {
+        LAST_NAME.with(|last| *last.borrow_mut() = Some(primary.to_owned()));
+        WARMING.set((true, true));
+        return true;
+    }
+    false
+}
+
 /// What [`read`] found for a pipeline.
 enum Found {
     /// The host's blob.
@@ -606,11 +663,13 @@ struct Counts {
     absent: AtomicU64,
     damaged: AtomicU64,
     /// Entries written, and their bytes (header included); writes that
-    /// failed; `GetCachedBlob` calls that failed.
+    /// failed; `GetCachedBlob` calls that failed; entries dropped when the
+    /// writer queue byte budget was saturated.
     written: AtomicU64,
     written_bytes: AtomicU64,
     write_failed: AtomicU64,
     blob_failed: AtomicU64,
+    dropped: AtomicU64,
     /// Entries in the writer's queue now, and the most at once.
     queue: AtomicU64,
     queue_peak: AtomicU64,
@@ -636,6 +695,7 @@ static COUNTS: Counts = Counts {
     written_bytes: AtomicU64::new(0),
     write_failed: AtomicU64::new(0),
     blob_failed: AtomicU64::new(0),
+    dropped: AtomicU64::new(0),
     queue: AtomicU64::new(0),
     queue_peak: AtomicU64::new(0),
     write: Timed::new(),
@@ -694,8 +754,7 @@ fn pipeline_in<T>(
     cached_blob: impl FnOnce(&T) -> windows::core::Result<Arc<[u8]>>,
 ) -> windows::core::Result<T> {
     LAST_NAME.with(|last| *last.borrow_mut() = Some(name.to_owned()));
-    if WARMING.get().0 && kind != "compute" && store.is_some_and(|store| store.on_disk(name)) {
-        WARMING.set((true, true));
+    if kind != "compute" && skip_if_on_disk_in(store, name) {
         return Err(windows::core::Error::from(windows::Win32::Foundation::E_ABORT));
     }
     let kind = KINDS.iter().position(|&k| k == kind).unwrap_or(KINDS.len() - 1);
@@ -790,20 +849,125 @@ fn pipeline_in<T>(
 fn cached_blob(pso: &ID3D12PipelineState) -> windows::core::Result<Arc<[u8]>> {
     // SAFETY: a live pipeline; the blob is copied out before it is released.
     let blob = unsafe { pso.GetCachedBlob()? };
-    let size = unsafe { blob.GetBufferSize() };
-    if size == 0 {
-        return Ok(Arc::from([]));
+    // SAFETY: the blob's own bytes, alive until it is released.
+    Ok(Arc::from(unsafe { blob_bytes(&blob) }))
+}
+
+/// Maximum queued pipeline blob bytes awaiting background disk write.
+const MAX_QUEUE_BYTES: usize = 64 << 20;
+
+/// Non-blocking byte-bounded gate for the background blob writer queue.
+struct QueueBudget {
+    limit: usize,
+    used: Mutex<usize>,
+}
+
+impl QueueBudget {
+    const fn new(limit: usize) -> Self {
+        Self { limit, used: Mutex::new(0) }
     }
-    // SAFETY: the nonempty blob owns these bytes until it is released.
-    let bytes = unsafe { std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), size) };
-    Ok(Arc::from(bytes))
+
+    /// Reserves `bytes` without blocking if queued writes remain within `limit`.
+    ///
+    /// Rejects `bytes > limit` even when `used == 0` so peak queued blob RAM
+    /// never overshoots `limit`, and returns `false` without blocking once
+    /// saturated so pipeline creation never stalls on disk I/O.
+    fn try_acquire(&self, bytes: usize) -> bool {
+        if bytes > self.limit {
+            return false;
+        }
+        let mut used = self.used.lock().unwrap_or_else(|e| e.into_inner());
+        if *used > self.limit - bytes {
+            return false;
+        }
+        *used += bytes;
+        true
+    }
+
+    fn release(&self, bytes: usize) {
+        let mut used = self.used.lock().unwrap_or_else(|e| e.into_inner());
+        *used = used.saturating_sub(bytes);
+    }
+
+    fn has_room(&self) -> bool {
+        *self.used.lock().unwrap_or_else(|e| e.into_inner()) < self.limit
+    }
+
+    #[cfg(test)]
+    fn used(&self) -> usize {
+        *self.used.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// Target budget released when a [`Reservation`] is dropped.
+enum BudgetRef {
+    Static(&'static QueueBudget),
+    #[cfg(test)]
+    Shared(Arc<QueueBudget>),
+}
+
+impl BudgetRef {
+    fn reserve(self, bytes: usize) -> Option<Reservation> {
+        let ok = match &self {
+            Self::Static(budget) => budget.try_acquire(bytes),
+            #[cfg(test)]
+            Self::Shared(budget) => budget.try_acquire(bytes),
+        };
+        if ok {
+            Some(Reservation { budget: self, bytes })
+        } else {
+            None
+        }
+    }
+
+    fn release(&self, bytes: usize) {
+        match self {
+            Self::Static(budget) => budget.release(bytes),
+            #[cfg(test)]
+            Self::Shared(budget) => budget.release(bytes),
+        }
+    }
+}
+
+/// RAII byte reservation held by a queued writer job so every exit path
+/// (successful write, I/O error, queue-send failure, or receiver shutdown)
+/// releases the originating budget exactly once.
+struct Reservation {
+    budget: BudgetRef,
+    bytes: usize,
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        self.budget.release(self.bytes);
+    }
+}
+
+/// Process-wide writer queue byte budget used by [`keep`].
+///
+/// Tests inject an isolated `Arc<QueueBudget>` via `keep_with_budget` instead
+/// of sharing this static so parallel tests never contend on or exhaust the
+/// global 64 MiB budget; preserve that injection seam across refactors.
+static WRITER_BUDGET: QueueBudget = QueueBudget::new(MAX_QUEUE_BYTES);
+
+/// Whether the background writer queue byte budget is currently below the
+/// 64 MiB limit (`MAX_QUEUE_BYTES`).
+pub(super) fn budget_has_room() -> bool {
+    WRITER_BUDGET.has_room()
 }
 
 /// What the writer is given.
 enum Job {
     /// An entry: written unless one is there already, or over it
     /// (`replace`: the one there was refused or damaged).
-    Entry { dir: PathBuf, pending: Arc<Pending>, name: String, blob: Arc<[u8]>, replace: bool },
+    Entry {
+        dir: PathBuf,
+        pending: Arc<Pending>,
+        name: String,
+        blob: Arc<[u8]>,
+        replace: bool,
+        reservation: Reservation,
+    },
     /// The list of the title's creations, and the counts' line after it.
     Created,
 }
@@ -811,24 +975,65 @@ enum Job {
 /// Publishes the blob for this process and, when scoped, for later runs;
 /// with no folder for them, retained in process within a cap ([`retain`]).
 fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
-    let mut pending = store.pending.lock().unwrap_or_else(|e| e.into_inner());
+    keep_with_sender(store, BudgetRef::Static(&WRITER_BUDGET), writer(), name, blob, replace);
+}
+
+#[cfg(test)]
+fn keep_with_budget(
+    store: &Store,
+    budget: &Arc<QueueBudget>,
+    name: &str,
+    blob: Arc<[u8]>,
+    replace: bool,
+) -> bool {
+    keep_with_sender(store, BudgetRef::Shared(Arc::clone(budget)), writer(), name, blob, replace)
+}
+
+fn keep_with_sender(
+    store: &Store,
+    budget: BudgetRef,
+    sender: Option<&Mutex<Sender<Job>>>,
+    name: &str,
+    blob: Arc<[u8]>,
+    replace: bool,
+) -> bool {
     let Some(dir) = &store.entries else {
+        let mut pending = store.pending.lock().unwrap_or_else(|e| e.into_inner());
         let mut retained = store.retained.lock().unwrap_or_else(|e| e.into_inner());
         retain(&mut pending, &mut retained, name, blob, store.retained_cap);
-        return;
+        return true;
     };
+    let Some(reservation) = budget.reserve(blob.len()) else {
+        COUNTS.dropped.fetch_add(1, Relaxed);
+        return false;
+    };
+    let Some(sender) = sender else {
+        drop(reservation);
+        return false;
+    };
+    let mut pending = store.pending.lock().unwrap_or_else(|e| e.into_inner());
     pending.insert(name.to_owned(), blob.clone());
     COUNTS.queue_peak.fetch_max(COUNTS.queue.fetch_add(1, Relaxed) + 1, Relaxed);
-    if !send(Job::Entry {
-        dir: dir.clone(),
-        pending: store.pending.clone(),
-        name: name.to_owned(),
-        blob,
-        replace,
-    }) {
+    let sent = sender
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .send(Job::Entry {
+            dir: dir.clone(),
+            pending: store.pending.clone(),
+            name: name.to_owned(),
+            blob,
+            replace,
+            reservation,
+        })
+        .is_ok();
+    if !sent {
         pending.remove(name);
+        if pending.is_empty() && pending.capacity() > 1024 {
+            pending.shrink_to(256);
+        }
         COUNTS.queue.fetch_sub(1, Relaxed);
     }
+    sent
 }
 
 /// The entries given to the writer and not written yet.
@@ -843,50 +1048,63 @@ pub(crate) fn queue_peak() -> u64 {
 }
 
 /// Removes a completed job's blob if a later job has not replaced it.
-fn forget(pending: &Pending, name: &str, blob: &Arc<[u8]>) {
-    let mut pending = pending.lock().unwrap_or_else(|e| e.into_inner());
-    if pending.get(name).is_some_and(|entry| Arc::ptr_eq(entry, blob)) {
-        pending.remove(name);
+fn forget(pending: &Pending, name: &str, blob: &Arc<[u8]>, reservation: Reservation) {
+    {
+        let mut pending = pending.lock().unwrap_or_else(|e| e.into_inner());
+        if pending.get(name).is_some_and(|entry| Arc::ptr_eq(entry, blob)) {
+            pending.remove(name);
+        }
+        if pending.is_empty() && pending.capacity() > 1024 {
+            pending.shrink_to(256);
+        }
     }
     COUNTS.queue.fetch_sub(1, Relaxed);
+    drop(reservation);
+}
+
+fn run_job(job: Job) {
+    match job {
+        Job::Entry { dir, pending, name, blob, replace, reservation } => {
+            write(&dir, &name, &blob, replace);
+            forget(&pending, &name, &blob, reservation);
+        }
+        Job::Created => {
+            save_created();
+            say("a save of the list");
+        }
+    }
+}
+
+fn writer() -> Option<&'static Mutex<Sender<Job>>> {
+    static WRITER: OnceLock<Option<Mutex<Sender<Job>>>> = OnceLock::new();
+    WRITER
+        .get_or_init(|| {
+            let (sender, jobs) = channel::<Job>();
+            let spawned = std::thread::Builder::new().name("larp-pipeline-blobs".into()).spawn(move || {
+                // Below the title's threads and ours that it waits for.
+                // SAFETY: a plain call on our own thread.
+                unsafe {
+                    use windows::Win32::System::Threading::*;
+                    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                }
+                for job in jobs {
+                    run_job(job);
+                }
+            });
+            match spawned {
+                Ok(_) => Some(Mutex::new(sender)),
+                Err(e) => {
+                    tracing::warn!(error = %e, "pipeline blobs: no thread to write them, pipelines are not kept");
+                    None
+                }
+            }
+        })
+        .as_ref()
 }
 
 /// Sends `job` to the writer, started on first use; whether it went.
 fn send(job: Job) -> bool {
-    static WRITER: OnceLock<Option<Mutex<Sender<Job>>>> = OnceLock::new();
-    let writer = WRITER.get_or_init(|| {
-        let (sender, jobs) = channel::<Job>();
-        let spawned = std::thread::Builder::new().name("larp-pipeline-blobs".into()).spawn(move || {
-            // Below the title's threads and ours that it waits for.
-            // SAFETY: a plain call on our own thread.
-            unsafe {
-                use windows::Win32::System::Threading::*;
-                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-            }
-            for job in jobs {
-                match job {
-                    Job::Entry { dir, pending, name, blob, replace } => {
-                        write(&dir, &name, &blob, replace);
-                        forget(&pending, &name, &blob);
-                    }
-                    Job::Created => {
-                        save_created();
-                        say("a save of the list");
-                    }
-                }
-            }
-        });
-        match spawned {
-            Ok(_) => Some(Mutex::new(sender)),
-            Err(e) => {
-                tracing::warn!(error = %e, "pipeline blobs: no thread to write them, pipelines are not kept");
-                None
-            }
-        }
-    });
-    writer
-        .as_ref()
-        .is_some_and(|sender| sender.lock().unwrap_or_else(|e| e.into_inner()).send(job).is_ok())
+    writer().is_some_and(|sender| sender.lock().unwrap_or_else(|e| e.into_inner()).send(job).is_ok())
 }
 
 /// Writes the entry named `name` (the writer's thread): to a temporary
@@ -944,14 +1162,53 @@ pub(crate) fn save_soon() {
     send(Job::Created);
 }
 
-/// At the end (`end_title`): waits up to 2 s for the
-/// writer's queue to be written, then says the counts.
-pub(crate) fn end() {
+/// At the end (`save_pipeline_cache_within`): waits up to `drain` for the
+/// writer's queue to be written, says the counts, and gives the blobs still
+/// queued (0: all written).
+pub(crate) fn end(drain: Duration) -> u64 {
+    let left = drained(|| COUNTS.queue.load(Relaxed), drain);
+    say("the end");
+    left
+}
+
+/// Waits until `queued` gives 0 or `drain` has passed; what it gives then.
+fn drained(queued: impl Fn() -> u64, drain: Duration) -> u64 {
     let began = Instant::now();
-    while COUNTS.queue.load(Relaxed) > 0 && began.elapsed() < Duration::from_secs(2) {
+    loop {
+        let left = queued();
+        if left == 0 || began.elapsed() >= drain {
+            return left;
+        }
         std::thread::sleep(Duration::from_millis(10));
     }
-    say("the end");
+}
+
+#[cfg(test)]
+mod drain_tests {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{Duration, Instant};
+
+    use super::drained;
+
+    #[test]
+    fn an_empty_queue_returns_at_once() {
+        let began = Instant::now();
+        assert_eq!(drained(|| 0, Duration::from_secs(10)), 0);
+        assert!(began.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn a_queue_that_empties_is_waited_for() {
+        let left = AtomicU64::new(3);
+        assert_eq!(drained(|| left.fetch_sub(1, Ordering::SeqCst).saturating_sub(1), Duration::from_secs(10)), 0);
+    }
+
+    #[test]
+    fn a_queue_still_full_at_the_deadline_gives_what_is_left() {
+        let began = Instant::now();
+        assert_eq!(drained(|| 7, Duration::from_millis(30)), 7);
+        assert!(began.elapsed() >= Duration::from_millis(30));
+    }
 }
 
 /// The counts' line, said `at` a save of the list, the end, or the
@@ -985,6 +1242,7 @@ fn say(at: &str) {
         written_mb = format_args!("{:.1}", COUNTS.written_bytes.load(Relaxed) as f64 / 1e6),
         write_failed = COUNTS.write_failed.load(Relaxed),
         no_blob_from_host = COUNTS.blob_failed.load(Relaxed),
+        dropped = COUNTS.dropped.load(Relaxed),
         queue_now = COUNTS.queue.load(Relaxed),
         queue_peak = COUNTS.queue_peak.load(Relaxed),
         writes = %COUNTS.write.text(),
@@ -995,8 +1253,9 @@ fn say(at: &str) {
         blob_mb = %blob_mb,
         "pipeline blobs since the start: pipelines created with their blob and made without one (no entry \
          on disk, a damaged entry, or a blob the host refused, by result code), entries written by the writer \
-         thread and their MB, its queue now and at most, and the times: writes, GetCachedBlob, reads, creation \
-         with a blob and without by kind, and the MB of the blobs created with by kind"
+         thread and their MB, entries dropped due to writer byte budget saturation, its queue now and at most, \
+         and the times: writes, GetCachedBlob, reads, creation with a blob and without by kind, and the MB of \
+         the blobs created with by kind"
     );
 }
 

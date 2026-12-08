@@ -65,7 +65,10 @@ pub fn mnk_enabled() -> bool {
 static RAW_DX: AtomicI32 = AtomicI32::new(0);
 static RAW_DY: AtomicI32 = AtomicI32::new(0);
 static WHEEL_ACCUM: AtomicI32 = AtomicI32::new(0);
-static MOUSE_BUTTONS: AtomicU32 = AtomicU32::new(0);
+/// Per-button packed state (left, right, middle, X1, X2 in `MB_` order):
+/// bit 0 = held, bits 1..16 = monotonic press generation, bits 16..64 = press timestamp (µs).
+static BUTTON_STATE: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+const BUTTON_HELD_BIT: u64 = 1;
 static CAPTURED: AtomicBool = AtomicBool::new(false);
 static RAW_INPUT_HWND: Mutex<usize> = Mutex::new(0);
 static CAPTURE_HWND: AtomicUsize = AtomicUsize::new(0);
@@ -512,6 +515,147 @@ const MB_RIGHT: u32 = 1 << 1;
 const MB_MIDDLE: u32 = 1 << 2;
 const MB_X1: u32 = 1 << 3;
 const MB_X2: u32 = 1 << 4;
+const BUTTON_BITS: [u32; 5] = [MB_LEFT, MB_RIGHT, MB_MIDDLE, MB_X1, MB_X2];
+
+#[cfg(any(windows, test))]
+const BUTTON_GEN_SHIFT: u32 = 1;
+#[cfg(any(windows, test))]
+const BUTTON_GEN_MASK: u64 = 0x7FFF;
+#[cfg(any(windows, test))]
+const BUTTON_TS_SHIFT: u32 = 16;
+#[cfg(any(windows, test))]
+const BUTTON_TS_MASK: u64 = (1u64 << 48) - 1;
+/// A button held by its window message longer than this is checked against
+/// the mouse itself ([`release_buttons_let_go`]).
+#[cfg(any(windows, test))]
+const BUTTON_STUCK_US: u64 = 150_000;
+
+#[cfg(any(windows, test))]
+fn button_index(bit: u32) -> usize {
+    (bit.trailing_zeros() as usize).min(BUTTON_BITS.len() - 1)
+}
+
+#[cfg(any(windows, test))]
+fn button_down_time(state: u64) -> u64 {
+    (state >> BUTTON_TS_SHIFT) & BUTTON_TS_MASK
+}
+
+#[cfg(any(windows, test))]
+fn pack_button_state(held: bool, generation: u64, down_at: u64) -> u64 {
+    u64::from(held)
+        | ((generation & BUTTON_GEN_MASK) << BUTTON_GEN_SHIFT)
+        | ((down_at & BUTTON_TS_MASK) << BUTTON_TS_SHIFT)
+}
+
+fn mouse_buttons_mask_of(states: &[AtomicU64; 5]) -> u32 {
+    states
+        .iter()
+        .zip(&BUTTON_BITS)
+        .filter_map(|(slot, &bit)| (slot.load(Ordering::Acquire) & BUTTON_HELD_BIT != 0).then_some(bit))
+        .fold(0, |mask, bit| mask | bit)
+}
+
+fn mouse_buttons_mask() -> u32 {
+    mouse_buttons_mask_of(&BUTTON_STATE)
+}
+
+#[cfg(any(windows, test))]
+fn button_down_on(states: &[AtomicU64; 5], bit: u32, now: u64) {
+    let ts = now & BUTTON_TS_MASK;
+    let _ = states[button_index(bit)].fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+        let next_gen = (((cur >> BUTTON_GEN_SHIFT) & BUTTON_GEN_MASK) + 1) & BUTTON_GEN_MASK;
+        Some(pack_button_state(true, next_gen, ts))
+    });
+}
+
+/// Notes `bit` down from its window message.
+#[cfg(windows)]
+fn button_down(bit: u32) {
+    button_down_on(&BUTTON_STATE, bit, super::now());
+}
+
+#[cfg(any(windows, test))]
+fn button_up_on(states: &[AtomicU64; 5], bit: u32) {
+    states[button_index(bit)].fetch_and(!BUTTON_HELD_BIT, Ordering::AcqRel);
+}
+
+#[cfg(windows)]
+fn button_up(bit: u32) {
+    button_up_on(&BUTTON_STATE, bit);
+}
+
+#[cfg(windows)]
+fn clear_mouse_buttons() {
+    for slot in &BUTTON_STATE {
+        slot.fetch_and(!BUTTON_HELD_BIT, Ordering::AcqRel);
+    }
+}
+
+/// Releases buttons in `states` held longer than [`BUTTON_STUCK_US`] at `now`
+/// (µs) that the mouse itself has up (`physically_down`), using a
+/// generation-checked `compare_exchange` so a concurrent `button_down_on`
+/// between the physical-state check and release is never lost.
+#[cfg(any(windows, test))]
+fn release_buttons_let_go_on(
+    states: &[AtomicU64; 5],
+    now: u64,
+    mut physically_down: impl FnMut(u32) -> bool,
+) -> u32 {
+    let now_ts = now & BUTTON_TS_MASK;
+    let mut released = 0u32;
+    for (slot, &bit) in states.iter().zip(&BUTTON_BITS) {
+        let snap = slot.load(Ordering::Acquire);
+        if snap & BUTTON_HELD_BIT == 0 {
+            continue;
+        }
+        if now_ts.saturating_sub(button_down_time(snap)) <= BUTTON_STUCK_US {
+            continue;
+        }
+        if physically_down(bit) {
+            continue;
+        }
+        if slot
+            .compare_exchange(snap, snap & !BUTTON_HELD_BIT, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+        {
+            released |= bit;
+        }
+    }
+    released
+}
+
+/// Lets go of the buttons held by their window messages that the mouse
+/// itself has up. A button's up message goes to the window under the
+/// cursor: when it came while the cursor was outside the title's window
+/// (focus taken for a moment, the confinement lost), the title's window
+/// never saw it and the button stayed held, a left or right click stuck on
+/// until it was pressed again. Only after [`BUTTON_STUCK_US`], so a click
+/// whose up message has not come yet still reaches the title.
+#[cfg(windows)]
+fn release_buttons_let_go() {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_SWAPBUTTON};
+    if mouse_buttons_mask() == 0 {
+        return;
+    }
+    // `GetAsyncKeyState` reads the physical buttons; the window messages
+    // are the logical ones, left and right swapped by that setting.
+    // SAFETY: plain queries without arguments to check.
+    let swapped = unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0;
+    let vk = |bit: u32| -> i32 {
+        match bit {
+            MB_LEFT if swapped => 0x02,
+            MB_LEFT => 0x01,
+            MB_RIGHT if swapped => 0x01,
+            MB_RIGHT => 0x02,
+            MB_MIDDLE => 0x04,
+            MB_X1 => 0x05,
+            _ => 0x06,
+        }
+    };
+    // SAFETY: a plain query of a virtual key's state.
+    let _ = release_buttons_let_go_on(&BUTTON_STATE, super::now(), |bit| unsafe { GetAsyncKeyState(vk(bit)) } < 0);
+}
 
 #[derive(Clone, Debug, PartialEq)]
 struct Bindings {
@@ -2394,27 +2538,87 @@ fn clear_raw_input_hwnd(hwnd: usize) -> bool {
 /// Raw Input deltas; centre-lock matches Darner/FPS relative-mouse behaviour (#1063).
 #[cfg(windows)]
 fn clip_cursor_to_client_center(hwnd: windows_sys::Win32::Foundation::HWND) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{ClipCursor, SetCursorPos};
+    let Some(clip) = centre_clip(hwnd) else {
+        return;
+    };
+    // SAFETY: plain calls with a local rectangle.
+    unsafe {
+        let _ = SetCursorPos(clip.left, clip.top);
+        ClipCursor(&clip);
+    }
+}
+
+/// The centre of a client rectangle (client coordinates); `None` for an
+/// empty one (a minimized window).
+fn client_centre(left: i32, top: i32, right: i32, bottom: i32) -> Option<(i32, i32)> {
+    (right > left && bottom > top).then_some(((left + right) / 2, (top + bottom) / 2))
+}
+
+/// The 1×1 clip at the window's client centre on screen, where a captured
+/// cursor is kept ([`clip_cursor_to_client_center`]).
+#[cfg(windows)]
+fn centre_clip(hwnd: windows_sys::Win32::Foundation::HWND) -> Option<windows_sys::Win32::Foundation::RECT> {
     use windows_sys::Win32::Foundation::{POINT, RECT};
     use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{ClipCursor, GetClientRect, SetCursorPos};
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetClientRect;
+    let mut rc = RECT::default();
+    // SAFETY: plain calls on the title's window with local out values.
     unsafe {
-        let mut rc = RECT::default();
         if GetClientRect(hwnd, &mut rc) == 0 {
+            return None;
+        }
+        let (x, y) = client_centre(rc.left, rc.top, rc.right, rc.bottom)?;
+        let mut c = POINT { x, y };
+        ClientToScreen(hwnd, &mut c);
+        Some(RECT { left: c.x, top: c.y, right: c.x + 1, bottom: c.y + 1 })
+    }
+}
+
+/// When the captured cursor's clip was last checked (µs, `super::now`).
+static CLIP_CHECKED_AT: AtomicU64 = AtomicU64::new(0);
+/// How often [`keep_clipped`] checks the clip at most, unless forced.
+const CLIP_CHECK_US: u64 = 50_000;
+
+/// Whether a check of the clip is due at `now`, the last at `last` (µs).
+fn clip_check_due(now: u64, last: u64, force: bool) -> bool {
+    force || now.saturating_sub(last) >= CLIP_CHECK_US
+}
+
+/// Puts the captured cursor's clip back if it is not the window's any more,
+/// at most every [`CLIP_CHECK_US`] unless `force`, and only while the
+/// window is in front. `set_capture` clips the cursor once, and Windows
+/// drops or replaces a clip whenever another window takes the front even
+/// for a moment (a notification, an overlay, a launcher) or the window
+/// moves, resizes or changes display. The hidden cursor then went where
+/// the mouse took it, and clicks landed on the windows behind the game
+/// (whose button-up messages the game then never saw).
+#[cfg(windows)]
+fn keep_clipped(hwnd: windows_sys::Win32::Foundation::HWND, force: bool) {
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetClipCursor, GetForegroundWindow};
+    if !CAPTURED.load(Ordering::Relaxed) {
+        return;
+    }
+    let now = super::now();
+    if !clip_check_due(now, CLIP_CHECKED_AT.load(Ordering::Relaxed), force) {
+        return;
+    }
+    CLIP_CHECKED_AT.store(now, Ordering::Relaxed);
+    // SAFETY: plain calls with local out values.
+    unsafe {
+        if GetForegroundWindow() != hwnd {
             return;
         }
-        let mut center = POINT {
-            x: (rc.left + rc.right) / 2,
-            y: (rc.top + rc.bottom) / 2,
+        let Some(want) = centre_clip(hwnd) else {
+            return;
         };
-        ClientToScreen(hwnd, &mut center);
-        let _ = SetCursorPos(center.x, center.y);
-        let clip = RECT {
-            left: center.x,
-            top: center.y,
-            right: center.x + 1,
-            bottom: center.y + 1,
-        };
-        ClipCursor(&clip);
+        let mut clip = RECT::default();
+        let same = GetClipCursor(&mut clip) != 0
+            && (clip.left, clip.top, clip.right, clip.bottom) == (want.left, want.top, want.right, want.bottom);
+        if !same {
+            clip_cursor_to_client_center(hwnd);
+        }
     }
 }
 
@@ -2486,7 +2690,7 @@ pub fn set_capture(hwnd: windows_sys::Win32::Foundation::HWND, capture: bool) ->
             if prev_hwnd != 0 && hidden_here != prev_hwnd {
                 os_post_cursor_sync(prev_hwnd);
             }
-            MOUSE_BUTTONS.store(0, Ordering::Relaxed);
+            clear_mouse_buttons();
             RIGHT_STICK_MOUSE_ACTIVE.store(false, Ordering::Relaxed);
             discard_motion();
             tracing::debug!("mouse: released");
@@ -2627,9 +2831,9 @@ pub fn handle_window_message(
     }
 
     match message {
-        wm::WM_SIZE | wm::WM_MOVE => {
+        wm::WM_SIZE | wm::WM_MOVE | wm::WM_WINDOWPOSCHANGED | wm::WM_DISPLAYCHANGE => {
             if owns_capture(target) {
-                os_clip_center(hwnd);
+                keep_clipped(hwnd, true);
             }
             false
         }
@@ -2695,24 +2899,24 @@ pub fn handle_window_message(
                 }
                 return false;
             }
-            MOUSE_BUTTONS.fetch_or(MB_LEFT, Ordering::Relaxed);
+            button_down(MB_LEFT);
             false
         }
         wm::WM_LBUTTONUP => {
             if !is_captured() || owns_capture(target) {
-                MOUSE_BUTTONS.fetch_and(!MB_LEFT, Ordering::Relaxed);
+                button_up(MB_LEFT);
             }
             false
         }
         wm::WM_RBUTTONDOWN => {
             if owns_capture(target) {
-                MOUSE_BUTTONS.fetch_or(MB_RIGHT, Ordering::Relaxed);
+                button_down(MB_RIGHT);
             }
             false
         }
         wm::WM_RBUTTONUP => {
             if !is_captured() || owns_capture(target) {
-                MOUSE_BUTTONS.fetch_and(!MB_RIGHT, Ordering::Relaxed);
+                button_up(MB_RIGHT);
             }
             false
         }
@@ -2722,13 +2926,13 @@ pub fn handle_window_message(
                 return true;
             }
             if owns_capture(target) {
-                MOUSE_BUTTONS.fetch_or(MB_MIDDLE, Ordering::Relaxed);
+                button_down(MB_MIDDLE);
             }
             false
         }
         wm::WM_MBUTTONUP => {
             if !is_captured() || owns_capture(target) {
-                MOUSE_BUTTONS.fetch_and(!MB_MIDDLE, Ordering::Relaxed);
+                button_up(MB_MIDDLE);
             }
             false
         }
@@ -2745,9 +2949,9 @@ pub fn handle_window_message(
             }
             if owns_capture(target) {
                 if hi == 1 {
-                    MOUSE_BUTTONS.fetch_or(MB_X1, Ordering::Relaxed);
+                    button_down(MB_X1);
                 } else if hi == 2 {
-                    MOUSE_BUTTONS.fetch_or(MB_X2, Ordering::Relaxed);
+                    button_down(MB_X2);
                 }
             }
             false
@@ -2756,9 +2960,9 @@ pub fn handle_window_message(
             let hi = (wparam >> 16) as u16;
             if !is_captured() || owns_capture(target) {
                 if hi == 1 {
-                    MOUSE_BUTTONS.fetch_and(!MB_X1, Ordering::Relaxed);
+                    button_up(MB_X1);
                 } else if hi == 2 {
-                    MOUSE_BUTTONS.fetch_and(!MB_X2, Ordering::Relaxed);
+                    button_up(MB_X2);
                 }
             }
             false
@@ -2837,6 +3041,7 @@ pub fn handle_window_message(
             if !owns_capture(target) {
                 return false;
             }
+            keep_clipped(hwnd, false);
             if let Some((dx, dy)) = os_raw_mouse_delta(lparam) {
                 // Relative motion
                 RAW_DX.fetch_add(dx, Ordering::Relaxed);
@@ -3239,7 +3444,9 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     let wheel_open = crate::mousehook::refresh_radial_wheel_cache();
 
     let mb = if captured {
-        MOUSE_BUTTONS.load(Ordering::Relaxed)
+        #[cfg(windows)]
+        release_buttons_let_go();
+        mouse_buttons_mask()
     } else {
         0
     };
@@ -3440,6 +3647,77 @@ mod tests {
         assert!(!should_hide_pad_cursor(wm::WM_SETCURSOR, wm::HTLEFT as isize, true));
         assert!(!should_hide_pad_cursor(wm::WM_SETCURSOR, wm::HTCLIENT as isize, false));
         assert!(!should_hide_pad_cursor(wm::WM_MOUSEMOVE, wm::HTCLIENT as isize, true));
+    }
+
+    #[test]
+    fn a_button_held_past_the_wait_and_up_on_the_mouse_is_let_go() {
+        let states: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+        button_down_on(&states, MB_LEFT, 1_000);
+        button_down_on(&states, MB_RIGHT, 1_000);
+        button_down_on(&states, MB_MIDDLE, 1_000);
+        let later = 1_000 + BUTTON_STUCK_US + 1;
+        // Still down on the mouse (a drag, a held aim): kept; others up on the mouse: let go.
+        let released = release_buttons_let_go_on(&states, later, |b| b == MB_RIGHT);
+        assert_eq!(released, MB_LEFT | MB_MIDDLE);
+        assert_eq!(mouse_buttons_mask_of(&states), MB_RIGHT);
+        // Remaining button released when physical mouse is up.
+        assert_eq!(release_buttons_let_go_on(&states, later, |_| false), MB_RIGHT);
+        assert_eq!(mouse_buttons_mask_of(&states), 0);
+        // Not held by a message: nothing to let go.
+        assert_eq!(release_buttons_let_go_on(&states, later, |_| false), 0);
+    }
+
+    #[test]
+    fn a_click_whose_up_message_has_not_come_yet_is_kept() {
+        let states: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+        button_down_on(&states, MB_LEFT, 1_000);
+        assert_eq!(release_buttons_let_go_on(&states, 1_000 + BUTTON_STUCK_US, |_| false), 0);
+        assert_eq!(release_buttons_let_go_on(&states, 1_000 + 10_000, |_| false), 0);
+        assert_eq!(mouse_buttons_mask_of(&states), MB_LEFT);
+    }
+
+    #[test]
+    fn a_new_press_arriving_before_stale_release_is_kept() {
+        // Case 1: concurrent fresh WM_*BUTTONDOWN arrives after physical check and before CAS.
+        let states: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+        button_down_on(&states, MB_LEFT, 1_000);
+        let later = 1_000 + BUTTON_STUCK_US + 1;
+        let released = release_buttons_let_go_on(&states, later, |bit| {
+            if bit == MB_LEFT {
+                button_down_on(&states, MB_LEFT, later);
+            }
+            false
+        });
+        assert_eq!(released, 0);
+        assert_eq!(mouse_buttons_mask_of(&states), MB_LEFT);
+
+        // Case 2: same-timestamp up-then-down ABA interleaving changes generation so CAS fails.
+        let states: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+        button_down_on(&states, MB_LEFT, 1_000);
+        let released = release_buttons_let_go_on(&states, later, |bit| {
+            if bit == MB_LEFT {
+                button_up_on(&states, MB_LEFT);
+                button_down_on(&states, MB_LEFT, 1_000);
+            }
+            false
+        });
+        assert_eq!(released, 0);
+        assert_eq!(mouse_buttons_mask_of(&states), MB_LEFT);
+    }
+
+    #[test]
+    fn the_clip_is_checked_at_most_every_50_ms_unless_forced() {
+        assert!(clip_check_due(1_000_000, 0, false));
+        assert!(!clip_check_due(1_000_000 + CLIP_CHECK_US - 1, 1_000_000, false));
+        assert!(clip_check_due(1_000_000 + CLIP_CHECK_US, 1_000_000, false));
+        assert!(clip_check_due(1_000_001, 1_000_000, true));
+    }
+
+    #[test]
+    fn a_minimized_window_has_no_centre_to_clip_to() {
+        assert_eq!(client_centre(0, 0, 3440, 1440), Some((1720, 720)));
+        assert_eq!(client_centre(0, 0, 0, 0), None);
+        assert_eq!(client_centre(10, 10, 10, 500), None);
     }
 
     fn ks(vk: u8) -> KeyState {
@@ -4417,7 +4695,7 @@ mod tests {
         map_released: bool,
         menu_open: bool,
         menu_capture: u8,
-        mouse_buttons: u32,
+        button_states: [u64; 5],
         right_stick_mouse_active: bool,
         raw_dx: i32,
         raw_dy: i32,
@@ -4445,7 +4723,7 @@ mod tests {
                 map_released: MAP_RELEASED.load(Ordering::Relaxed),
                 menu_open: crate::settings::is_open(),
                 menu_capture: MENU_CAPTURE.load(Ordering::Relaxed),
-                mouse_buttons: MOUSE_BUTTONS.load(Ordering::Relaxed),
+                button_states: std::array::from_fn(|i| BUTTON_STATE[i].load(Ordering::Relaxed)),
                 right_stick_mouse_active: RIGHT_STICK_MOUSE_ACTIVE.load(Ordering::Relaxed),
                 raw_dx: RAW_DX.load(Ordering::Relaxed),
                 raw_dy: RAW_DY.load(Ordering::Relaxed),
@@ -4460,7 +4738,9 @@ mod tests {
             *RAW_INPUT_HWND.lock().unwrap_or_else(|e| e.into_inner()) = 0;
             CAPTURE_HWND.store(0, Ordering::Relaxed);
             set_thread_hidden_by_hwnd_for_test(0);
-            MOUSE_BUTTONS.store(0, Ordering::Relaxed);
+            for slot in &BUTTON_STATE {
+                slot.store(0, Ordering::Relaxed);
+            }
             RIGHT_STICK_MOUSE_ACTIVE.store(false, Ordering::Relaxed);
             RAW_DX.store(0, Ordering::Relaxed);
             RAW_DY.store(0, Ordering::Relaxed);
@@ -4484,7 +4764,9 @@ mod tests {
             MAP_RELEASED.store(self.map_released, Ordering::Relaxed);
             crate::settings::set_menu_open_for_test(self.menu_open);
             MENU_CAPTURE.store(self.menu_capture, Ordering::Relaxed);
-            MOUSE_BUTTONS.store(self.mouse_buttons, Ordering::Relaxed);
+            for (slot, &saved_state) in BUTTON_STATE.iter().zip(&self.button_states) {
+                slot.store(saved_state, Ordering::Relaxed);
+            }
             RIGHT_STICK_MOUSE_ACTIVE.store(self.right_stick_mouse_active, Ordering::Relaxed);
             RAW_DX.store(self.raw_dx, Ordering::Relaxed);
             RAW_DY.store(self.raw_dy, Ordering::Relaxed);
@@ -4689,7 +4971,7 @@ mod tests {
         assert!(mouse_captured());
         assert_eq!(CAPTURE_HWND.load(Ordering::Acquire), PRESENTER_RAW);
         assert_eq!(raw_input_hwnd(), PRESENTER_RAW);
-        assert_eq!(MOUSE_BUTTONS.load(Ordering::Relaxed) & MB_LEFT, 0);
+        assert_eq!(mouse_buttons_mask() & MB_LEFT, 0);
         assert_eq!(
             MockOsGuard::take_ops(),
             vec![
@@ -4706,14 +4988,14 @@ mod tests {
             1,
             0,
         ));
-        assert_ne!(MOUSE_BUTTONS.load(Ordering::Relaxed) & MB_LEFT, 0);
+        assert_ne!(mouse_buttons_mask() & MB_LEFT, 0);
         assert!(!larp_gpu::dispatch_presenter_message(
             presenter_hwnd,
             wm::WM_LBUTTONUP,
             0,
             0,
         ));
-        assert_eq!(MOUSE_BUTTONS.load(Ordering::Relaxed) & MB_LEFT, 0);
+        assert_eq!(mouse_buttons_mask() & MB_LEFT, 0);
         assert!(MockOsGuard::take_ops().is_empty());
 
         // (c) Background TITLE_HWND focus loss, deactivation, resize, or teardown must NOT
@@ -5203,7 +5485,7 @@ mod tests {
         assert_eq!(capture_hwnd(), HWND_A);
         assert_eq!(raw_input_hwnd(), HWND_A);
         assert_eq!(thread_hidden_by_hwnd(), HWND_A);
-        assert_eq!(MOUSE_BUTTONS.load(Ordering::Relaxed) & MB_LEFT, 0);
+        assert_eq!(mouse_buttons_mask() & MB_LEFT, 0);
         assert_eq!(
             MockOsGuard::take_ops(),
             vec![MockOsOp::RegisterRaw(HWND_B), MockOsOp::RegisterRaw(HWND_B)]

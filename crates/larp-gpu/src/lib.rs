@@ -54,6 +54,7 @@ pub mod dlssfg;
 /// The programs of the title's depth of field, listed; nothing acts on them yet.
 pub mod dof;
 pub mod mfg;
+mod mip_bias;
 pub mod slfg;
 pub mod ffx;
 pub mod fsr;
@@ -111,6 +112,7 @@ mod rt;
 mod sampler;
 pub mod shader_cache;
 pub mod shader_replace;
+pub mod shader_warm;
 pub mod sharpen;
 mod memory;
 mod shadow;
