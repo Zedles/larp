@@ -42,8 +42,7 @@ pub enum Target {
     /// Live exposure brightness offset in EV (`larp_gpu::planes`): -2.0 to +2.0.
     Exposure,
     /// HDR10 output (`larp_gpu::hdr`): 0 off, 1 on. The swap chain's colour
-    /// space and metadata are chosen when it is made, so a change is for the
-    /// next start.
+    /// space is chosen when it is made, so a change is for the next start.
     HdrOutput,
     /// SDR paper white on an HDR10 output, in nits (`larp_gpu::hdr`): live,
     /// the plane compositor reads it every present.
@@ -415,10 +414,10 @@ pub const SETTINGS: &[Setting] = &[
         key: "hdr",
         page: Page::Picture,
         label: "HDR10 output",
-        about: "HDR10 presentation: the swap chain in G2084/P2020 with Rec.2020 primaries, the D65 white point and the display's measured mastering range. Needs Windows HDR on for the display. Takes effect at the next start.",
+        about: "HDR10 presentation: the swap chain in G2084/P2020. Needs Windows HDR on for the display. Takes effect at the next start.",
         target: Target::HdrOutput,
         choices: &[c("off", 0.0), c("on", 1.0)],
-        when: When::Start("the swap chain's colour space and HDR10 metadata are chosen when it is made"),
+        when: When::Start("the swap chain's colour space is chosen when it is made"),
         env: Some("LARP_HDR"),
     },
     Setting {
