@@ -70,6 +70,9 @@ pub enum Target {
     /// Horizontal first-person vehicle FOV in 16:9-equivalent degrees (`larp_hle::firstperson`),
     /// following `FirstPersonFov` at default, keeping title FOV at 0, or 70 to 120.
     FirstPersonVehicleFov,
+    /// The title's vignette (`larp_hle::screenfx`): 0 left out, 1 as the
+    /// title draws it.
+    Vignette,
     /// Display language for the layer's menu, overlay and advisor
     /// (`larp_core::i18n`): index into `LANGUAGE_TAGS`, or `None` for auto.
     Language,
@@ -104,6 +107,7 @@ impl Target {
             Target::FirstPerson => Some("off"),
             Target::FirstPersonFov => Some("title"),
             Target::FirstPersonVehicleFov => Some("same as 1P FOV"),
+            Target::Vignette => Some("on"),
         }
     }
 
@@ -129,6 +133,7 @@ impl Target {
             | Target::FirstPerson
             | Target::FirstPersonFov
             | Target::FirstPersonVehicleFov
+            | Target::Vignette
             | Target::Language => false,
         }
     }
@@ -569,6 +574,16 @@ pub const SETTINGS: &[Setting] = &[
         ],
         when: When::Now,
         env: Some("LARP_FIRST_PERSON_VEHICLE_FOV"),
+    },
+    Setting {
+        key: "vignette",
+        page: Page::Picture,
+        label: "Vignette",
+        about: "The darkened corners and edges of the picture, also when aiming or moving fast. Off removes them. Game build 1.0.2.1 only.",
+        target: Target::Vignette,
+        choices: SWITCH,
+        when: When::Now,
+        env: None,
     },
     Setting {
         key: "scaling_mode",
