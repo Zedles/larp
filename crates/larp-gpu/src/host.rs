@@ -18324,6 +18324,20 @@ impl Host {
         }
     }
 
+    /// [`Host::uav_buffer`] for a host copy of a buffer object, placed in a
+    /// shared heap with `LARP_COPY_SLAB=1` (`crate::copyslab`).
+    #[track_caller]
+    pub(crate) fn uav_buffer_copy(&self, size: u64) -> Option<ID3D12Resource> {
+        if crate::copyslab::on()
+            && let Some(buffer) = crate::copyslab::buffer(&self.device, size)
+        {
+            crate::made::at("card buffer", size);
+            note_buffer("unordered access, in a shared heap", &buffer, size);
+            return Some(buffer);
+        }
+        self.uav_buffer(Pool::Copies, size)
+    }
+
     /// A device-local buffer shaders may write (unordered access) and indirect
     /// execution may read, starting in the common state, counted in `pool`
     /// (`crate::hostmem`).
@@ -18401,6 +18415,11 @@ impl Host {
         let made = unsafe {
             if let Some((heap, offset)) = placement {
                 device.CreatePlacedResource2(heap, offset, &desc, D3D12_BARRIER_LAYOUT_UNDEFINED, None, None, &mut buffer)
+            } else if crate::copyslab::owned_on()
+                && let Some(placed) = crate::copyslab::owned(&device, size)
+            {
+                buffer = Some(placed);
+                Ok(())
             } else {
                 crate::made::at("card buffer", size);
                 MADE[4].fetch_add(1, Ordering::Relaxed);
