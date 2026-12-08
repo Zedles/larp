@@ -265,7 +265,11 @@ dependencies = [
  "cc",
  "larp-core",
  "larp-formats",
+<<<<<<< HEAD
  "larp-game",
+=======
+ "larp-gpu",
+>>>>>>> refs/remotes/pr/3700
  "larp-pipeline",
  "larp-shader",
  "larp-tracy",
