@@ -5,7 +5,7 @@
 use std::ffi::{c_char, c_void};
 
 use super::xgameruntime::{
-    Guid, HRESULT, Interface, Methods, NOT_SUPPORTED, Object, add_ref, missing, put, text,
+    Guid, HRESULT, Interface, Methods, NOT_SUPPORTED, Object, S_OK, add_ref, missing, put, text,
 };
 
 /// HDR mode; asked for with this interface id since 2020.
@@ -133,13 +133,93 @@ fn last_error() -> HRESULT {
     (0x8007_0000 | (code & 0xffff)) as i32
 }
 
-// shortcut: screenshots fail as if capture were unavailable. Taking one needs
-// a hook in the GPU side: the last presented frame read back as BGRA8 (size,
-// row pitch, bytes) on request, e.g. `larp_gpu::last_frame() ->
-// Option<Frame>`, copied from the back buffer after `PresentX`.
-extern "system" fn take_screenshot(_: This, _user: *const c_void, _result: *mut c_void) -> HRESULT {
-    tracing::debug!("screenshot: not taken");
-    NOT_SUPPORTED
+/// A screenshot (`XAppCaptureTakeScreenshot`): the picture shown two
+/// presents from now is saved whole as a PNG file in [`photo_folder`]. The
+/// title takes photo mode's photos this way; when this failed it said it
+/// could not save them. One is taken at a time: while an earlier one is
+/// still to be saved this fails with [`PHOTO_BUSY`] and takes nothing, so
+/// the title is never told of a photo that is not saved. The result (`XAppCaptureTakeScreenshotResult`: the
+/// local id, 250 chars, then at 252 the formats it is in) names it, in SDR.
+/// The title's own gallery does not see it: nothing here reads a
+/// screenshot back.
+extern "system" fn take_screenshot(_: This, _user: *const c_void, result: *mut c_void) -> HRESULT {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static TAKEN: AtomicU32 = AtomicU32::new(0);
+    const LOCAL_ID_MAX: usize = 250;
+    const FORMATS: usize = 252;
+    const SDR: u32 = 1;
+    let folder = photo_folder();
+    if !larp_gpu::capture::photo(folder.clone()) {
+        tracing::warn!("screenshot: not taken, an earlier one is still being saved");
+        return PHOTO_BUSY;
+    }
+    let n = TAKEN.fetch_add(1, Ordering::Relaxed) + 1;
+    if !result.is_null() {
+        let id = format!("larp-photo-{n}\0");
+        // SAFETY: the title's result structure, its local id `LOCAL_ID_MAX`
+        // bytes and the formats after it.
+        unsafe {
+            let out = result.cast::<u8>();
+            out.copy_from_nonoverlapping(id.as_ptr(), id.len().min(LOCAL_ID_MAX));
+            out.add(FORMATS).cast::<u32>().write_unaligned(SDR);
+        }
+    }
+    tracing::info!(n, folder = %folder.display(), "screenshot: taken, saved as a photo");
+    S_OK
+}
+
+/// A screenshot asked for while an earlier one is still to be saved
+/// (`HRESULT_FROM_WIN32(ERROR_BUSY)`).
+const PHOTO_BUSY: HRESULT = 0x8007_00AA_u32 as i32;
+
+/// Where screenshots go: `LARP_PHOTO_DIR`, else `larp photos` in the user's
+/// Pictures folder (where Windows has it, OneDrive's included).
+fn photo_folder() -> std::path::PathBuf {
+    use std::path::PathBuf;
+    static FOLDER: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    FOLDER
+        .get_or_init(|| {
+            if let Some(dir) = std::env::var_os("LARP_PHOTO_DIR").filter(|d| !d.is_empty()) {
+                return PathBuf::from(dir);
+            }
+            let pictures = pictures_folder()
+                .or_else(|| {
+                    std::env::var_os("USERPROFILE").map(|home| PathBuf::from(home).join("Pictures"))
+                })
+                .unwrap_or_else(|| PathBuf::from("."));
+            pictures.join("larp photos")
+        })
+        .clone()
+}
+
+/// The user's Pictures folder, as Explorer's shell folders name it.
+fn pictures_folder() -> Option<std::path::PathBuf> {
+    use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_SZ, RegGetValueW};
+    let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+    let key = wide(r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders");
+    let value = wide("My Pictures");
+    let mut buffer = vec![0u16; 1024];
+    let mut bytes = (buffer.len() * 2) as u32;
+    // SAFETY: terminated strings and a buffer of `bytes` bytes. An
+    // expandable value comes back expanded (`RRF_RT_REG_SZ` without
+    // `RRF_NOEXPAND`).
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            key.as_ptr(),
+            value.as_ptr(),
+            RRF_RT_REG_SZ,
+            std::ptr::null_mut(),
+            buffer.as_mut_ptr().cast(),
+            &mut bytes,
+        )
+    };
+    if status != 0 {
+        return None;
+    }
+    let len = buffer.iter().position(|&c| c == 0).unwrap_or(buffer.len());
+    let path = String::from_utf16_lossy(&buffer[..len]);
+    (!path.is_empty()).then(|| std::path::PathBuf::from(path))
 }
 
 static HDR_VTABLE: Methods<5> = Methods([
