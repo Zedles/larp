@@ -979,7 +979,9 @@ impl Layout {
         let tile_rows = (m.height as usize).div_ceil(bh);
         let tile_cols = (m.width as usize).div_ceil(bw);
 
-        for z in 0..depth {
+        // One row of macro-tiles (`by`) of slice `z`, into or out of `dst`,
+        // whose first byte is linear offset `dst_at` (0: all of it).
+        let tile_row = |src: &[u8], dst: &mut [u8], dst_at: usize, z: u32, by: usize| {
             let (s, inner) = self.split(first + z);
             let base = if self.thick {
                 m.offset + u64::from(s) * slab
@@ -988,31 +990,77 @@ impl Layout {
             } as usize;
             let z_off = table.axes[2][inner as usize] as usize;
             let linear_z = z as usize * depth_pitch;
-
-            for by in 0..tile_rows {
-                let y0 = by * bh;
-                let tile_h = (m.height as usize - y0).min(bh);
-                let tile_row_base = base + ((by * blocks_per_row) << block_log2);
-
-                for bx in 0..tile_cols {
-                    let x0 = bx * bw;
-                    let tile_w = (m.width as usize - x0).min(bw);
-                    let block_start = tile_row_base + (bx << block_log2);
-                    let lin_base = linear_z + y0 * row_pitch + x0 * n;
-
-                    let block = BlockCopy {
-                        block_start,
-                        block_bytes,
-                        lin_base,
-                        row_pitch,
-                        elem_bytes: n,
-                        z_off,
-                        table,
-                    };
-                    copy_block::<DETILE>(src, dst, &block, tile_w, tile_h, block_log2);
-                }
+            let y0 = by * bh;
+            let tile_h = (m.height as usize - y0).min(bh);
+            let tile_row_base = base + ((by * blocks_per_row) << block_log2);
+            for bx in 0..tile_cols {
+                let x0 = bx * bw;
+                let tile_w = (m.width as usize - x0).min(bw);
+                let block_start = tile_row_base + (bx << block_log2);
+                let lin_base = linear_z + y0 * row_pitch + x0 * n - dst_at;
+                let block = BlockCopy {
+                    block_start,
+                    block_bytes,
+                    lin_base,
+                    row_pitch,
+                    elem_bytes: n,
+                    z_off,
+                    table,
+                };
+                copy_block::<DETILE>(src, dst, &block, tile_w, tile_h, block_log2);
             }
+        };
+
+        // A large detile (a 2K/4K mip 0, or a 3D mip of many slices; 8 MiB
+        // or more) is split into up to 4 bands of macro-tile rows across all
+        // its slices, one thread each: each band writes its own rows of the
+        // linear copy. Smaller ones, and tiling (which writes the tiled
+        // copy, where bands interleave), run inline: at 1-4 MiB (2K R8, 1K
+        // BC7 4KB_S) starting the threads cost more than the copy.
+        const PARALLEL_MIN_BYTES: usize = 8 << 20;
+        let units = depth as usize * tile_rows;
+        let unit_at = |u: usize| (u / tile_rows) * depth_pitch + (u % tile_rows) * bh * row_pitch;
+        let total = depth as usize * m.height as usize * bytes;
+        // Bands split the linear rows in order: they must not overlap, which
+        // a depth pitch shorter than a slice's rows would make them.
+        let ordered = depth == 1 || depth_pitch >= (m.height as usize - 1) * row_pitch + bytes;
+        let workers = if DETILE && ordered && units >= 8 && total >= PARALLEL_MIN_BYTES {
+            std::thread::available_parallelism()
+                .map_or(1, |n| n.get())
+                .min(4)
+                .min(total / (2 << 20))
+                .min(units)
+        } else {
+            1
+        };
+        if workers <= 1 {
+            for u in 0..units {
+                tile_row(src, dst, 0, (u / tile_rows) as u32, u % tile_rows);
+            }
+            return Ok(());
         }
+        let per_band = units.div_ceil(workers);
+        let end = need;
+        let tile_row = &tile_row;
+        std::thread::scope(|scope| {
+            let mut rest = &mut dst[..end];
+            let mut at = 0usize;
+            let mut u0 = 0usize;
+            while u0 < units {
+                let u1 = (u0 + per_band).min(units);
+                let band_end = if u1 < units { unit_at(u1) } else { end };
+                let (band, tail) = std::mem::take(&mut rest).split_at_mut(band_end - at);
+                rest = tail;
+                let band_start = at;
+                at = band_end;
+                scope.spawn(move || {
+                    for u in u0..u1 {
+                        tile_row(src, band, band_start, (u / tile_rows) as u32, u % tile_rows);
+                    }
+                });
+                u0 = u1;
+            }
+        });
         Ok(())
     }
 }
@@ -1542,6 +1590,160 @@ impl Texture {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn verify_roundtrip(desc: Desc, mip: u32, slice: u32, extra_pitch: usize) {
+        let layout = Layout::new(&desc).expect("valid layout");
+        let m = &layout.mips[mip as usize];
+        let n = desc.element_bytes as usize;
+        let row_bytes = m.width as usize * n;
+        let row_pitch = row_bytes + extra_pitch;
+        let depth_pitch = row_pitch * m.height as usize;
+
+        let mut tiled = vec![0u8; layout.size as usize];
+        for (i, b) in tiled.iter_mut().enumerate() {
+            *b = ((i.wrapping_mul(131) ^ (i >> 7)) & 0xFF) as u8;
+        }
+        let mut linear = vec![0xAAu8; depth_pitch * m.depth as usize];
+        layout
+            .detile(&tiled, mip, slice, &mut linear, row_pitch, depth_pitch)
+            .expect("detile");
+
+        // Spot-check exact element placement against scalar `Layout::offset`.
+        let step_x = (m.width / 17).max(1);
+        let step_y = (m.height / 17).max(1);
+        for z in 0..m.depth {
+            let z_coord = if desc.dimension == Dimension::Tex3d { z } else { slice };
+            for y in (0..m.height).step_by(step_y as usize) {
+                for x in (0..m.width).step_by(step_x as usize) {
+                    let off = layout.offset(mip, x, y, z_coord).unwrap() as usize;
+                    let lin = z as usize * depth_pitch + y as usize * row_pitch + x as usize * n;
+                    assert_eq!(&linear[lin..lin + n], &tiled[off..off + n]);
+                }
+            }
+        }
+
+        // Round-trip back via `tile` and verify re-detiling matches byte-for-byte.
+        let mut retiled = vec![0u8; layout.size as usize];
+        layout
+            .tile(&mut retiled, mip, slice, &linear, row_pitch, depth_pitch)
+            .expect("tile");
+        let mut redetiled = vec![0x55u8; depth_pitch * m.depth as usize];
+        layout
+            .detile(&retiled, mip, slice, &mut redetiled, row_pitch, depth_pitch)
+            .expect("re-detile");
+        for z in 0..m.depth as usize {
+            for y in 0..m.height as usize {
+                let off = z * depth_pitch + y * row_pitch;
+                assert_eq!(&redetiled[off..off + row_bytes], &linear[off..off + row_bytes]);
+            }
+        }
+    }
+
+    #[test]
+    fn detile_and_tile_match_offset_for_small_odd_and_large_parallel_mips() {
+        // Small BC7 with non-power-of-two width (exercises body + partial trailing run).
+        verify_roundtrip(
+            Desc {
+                dimension: Dimension::Tex2d,
+                width: 300,
+                height: 204,
+                depth: 1,
+                mips: 4,
+                element_bytes: 16,
+                block: 4,
+                samples: 1,
+                swizzle: Swizzle::SW_64KB_S,
+            },
+            0,
+            0,
+            64,
+        );
+
+        // 2048x1024 BC7 mip-0 (512x256 blocks * 16 B = 2 MiB: one thread).
+        verify_roundtrip(
+            Desc {
+                dimension: Dimension::Tex2d,
+                width: 2048,
+                height: 1024,
+                depth: 1,
+                mips: 1,
+                element_bytes: 16,
+                block: 4,
+                samples: 1,
+                swizzle: Swizzle::SW_64KB_D,
+            },
+            0,
+            0,
+            256,
+        );
+
+        // 4-byte RGBA8 512x512 (1 MiB: one thread, another chunk size).
+        verify_roundtrip(
+            Desc {
+                dimension: Dimension::Tex2d,
+                width: 512,
+                height: 512,
+                depth: 1,
+                mips: 1,
+                element_bytes: 4,
+                block: 1,
+                samples: 1,
+                swizzle: Swizzle::SW_64KB_S,
+            },
+            0,
+            0,
+            0,
+        );
+    }
+
+    /// A 2D mip 0 of 8 MiB: detiled in bands of macro-tile rows on several
+    /// threads, with and without padding between rows.
+    #[test]
+    fn detile_of_a_large_mip_bands_its_tile_rows() {
+        for extra_pitch in [0, 64] {
+            verify_roundtrip(
+                Desc {
+                    dimension: Dimension::Tex2d,
+                    width: 2048,
+                    height: 1024,
+                    depth: 1,
+                    mips: 1,
+                    element_bytes: 4,
+                    block: 1,
+                    samples: 1,
+                    swizzle: Swizzle::SW_64KB_S,
+                },
+                0,
+                0,
+                extra_pitch,
+            );
+        }
+    }
+
+    /// A 3D mip whose slices are each under the parallel threshold but
+    /// together over it: one set of bands across all its slices, with and
+    /// without padding between rows.
+    #[test]
+    fn detile_of_a_3d_mip_bands_rows_across_its_slices() {
+        for extra_pitch in [0, 64] {
+            verify_roundtrip(
+                Desc {
+                    dimension: Dimension::Tex3d,
+                    width: 256,
+                    height: 256,
+                    depth: 32,
+                    mips: 1,
+                    element_bytes: 4,
+                    block: 1,
+                    samples: 1,
+                    swizzle: Swizzle::SW_64KB_S,
+                },
+                0,
+                0,
+                extra_pitch,
+            );
+        }
+    }
 
     #[test]
     fn volume_depth_pitch_must_cover_the_last_active_row() {
