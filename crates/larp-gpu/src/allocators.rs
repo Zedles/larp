@@ -101,10 +101,31 @@ fn lock(pooled: &Pooled) -> std::sync::MutexGuard<'_, State> {
     pooled.state.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Maximum reset command allocators kept warm per kind (`DIRECT` / `COPY`)
+/// so bursts do not retain hundreds of heavyweight native command heaps in RAM
+/// for the rest of the session.
+const MAX_FREE_ALLOCATORS: usize = 32;
+
 /// Allocators reset, with no list recorded from them, by kind.
 static FREE: Mutex<[Vec<Arc<Pooled>>; 2]> = Mutex::new([Vec::new(), Vec::new()]);
 
-/// Resets an allocator no lease and no thread holds and keeps it for reuse.
+/// Keeps `pool` bounded to `max` entries, draining older excess entries into
+/// the returned vector so D3D12 COM drops happen outside the [`FREE`] mutex.
+fn trim_pool_to<T>(pool: &mut Vec<T>, max: usize) -> Vec<T> {
+    if pool.len() <= max {
+        return Vec::new();
+    }
+    let excess = pool.len() - max;
+    let drained: Vec<T> = pool.drain(..excess).collect();
+    if pool.capacity() > max.saturating_mul(4).max(32) {
+        pool.shrink_to(max);
+    }
+    drained
+}
+
+/// Resets an allocator no lease and no thread holds and keeps it for reuse up
+/// to [`MAX_FREE_ALLOCATORS`] per kind, releasing older excess allocators back
+/// to D3D12.
 /// (Nothing else can reach it: no thread takes it, no list is on it.)
 fn free(pooled: Arc<Pooled>) {
     // SAFETY: every list recorded from it since its reset gave its lease
@@ -114,7 +135,12 @@ fn free(pooled: Arc<Pooled>) {
     }
     COUNTS[RESET].fetch_add(1, Relaxed);
     let kind = pooled.kind;
-    FREE.lock().unwrap_or_else(|e| e.into_inner())[kind].push(pooled);
+    let excess = {
+        let mut free = FREE.lock().unwrap_or_else(|e| e.into_inner());
+        free[kind].push(pooled);
+        trim_pool_to(&mut free[kind], MAX_FREE_ALLOCATORS)
+    };
+    drop(excess);
 }
 
 /// A thread's allocators for the frame, by kind.
@@ -131,7 +157,7 @@ fn drain_preserving_capacity<T>(items: &mut Vec<T>, mut consume: impl FnMut(T)) 
 
 #[cfg(test)]
 mod tests {
-    use super::drain_preserving_capacity;
+    use super::{MAX_FREE_ALLOCATORS, drain_preserving_capacity, trim_pool_to};
 
     #[test]
     fn draining_allocators_keeps_the_per_kind_vector_allocation() {
@@ -147,6 +173,27 @@ mod tests {
         assert!(allocators.is_empty());
         assert_eq!(allocators.as_ptr(), allocation);
         assert_eq!(allocators.capacity(), capacity);
+    }
+
+    #[test]
+    fn trim_pool_to_caps_at_max_drains_oldest_and_shrinks_excess_capacity() {
+        let mut pool = Vec::with_capacity(MAX_FREE_ALLOCATORS * 5);
+        pool.extend(0..(MAX_FREE_ALLOCATORS + 5));
+
+        let drained = trim_pool_to(&mut pool, MAX_FREE_ALLOCATORS);
+
+        assert_eq!(drained, (0..5).collect::<Vec<_>>());
+        assert_eq!(pool, (5..(MAX_FREE_ALLOCATORS + 5)).collect::<Vec<_>>());
+        assert!(pool.capacity() < MAX_FREE_ALLOCATORS * 5);
+        assert!(pool.capacity() >= MAX_FREE_ALLOCATORS);
+    }
+
+    #[test]
+    fn trim_pool_to_noops_at_or_below_max() {
+        let mut pool: Vec<usize> = (0..MAX_FREE_ALLOCATORS).collect();
+        let drained = trim_pool_to(&mut pool, MAX_FREE_ALLOCATORS);
+        assert!(drained.is_empty());
+        assert_eq!(pool.len(), MAX_FREE_ALLOCATORS);
     }
 }
 
