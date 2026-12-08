@@ -7,8 +7,9 @@
 //! sources: each `<16 hex>.<stage>.hlsl` into `<16 hex>.<stage>.dxil` when
 //! that is missing or older than the source or than any include (`*.hlsli`,
 //! `*.h` under `shaders/`); and a `.views` or `.interface` file beside a
-//! source is copied beside the output. A file that fails, or is misnamed,
-//! fails the build.
+//! source is copied beside the output. Replacements with annotated static
+//! samplers can generate an `.interface` from their HLSL. A file that
+//! fails, or is misnamed, fails the build.
 //!
 //! The compiler is dxc: the one `DXC` names, else on a Windows host the
 //! newest of the Windows Kits, else `dxc` on the path. Flags: `-O3` (dxc's
@@ -34,9 +35,12 @@ use std::time::SystemTime;
 #[path = "build_support/shader_sources.rs"]
 mod shader_sources;
 use shader_sources::source_files;
+#[path = "build_support/sampler_interface.rs"]
+mod sampler_interface;
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=build_support/sampler_interface.rs");
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
         println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKVersion,DATA");
         println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKPath,DATA");
@@ -190,6 +194,10 @@ fn replacements() {
             continue;
         }
         let source = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        if let Err(e) = sampler_interface::update(path, &source, &out.join(format!("{name}.interface"))) {
+            failed.push(format!("{}: {e}", path.display()));
+            continue;
+        }
         let uses_layout = source.lines().any(|line| line.trim() == "#include \"view_heap_layout.hlsli\"");
         let needs_nvidia_od = name == "191ecaed66eea3b1.compute";
         let variants: Vec<(PathBuf, Option<u32>, &str)> = [

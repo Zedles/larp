@@ -254,6 +254,11 @@ strides                                        # t255, with the heap's buffer vi
 sampler 0 00000000 00c00000 18500000 00000000  # s0 from the console's four words (hex); `compare` after them
 ```
 
+If a replacement needs only immediate samplers, add `// larp: generate sampler interface` to its HLSL
+instead of adding a handwritten interface. Each `SamplerState` or `SamplerComparisonState` declaration
+must bind a consecutive `s` register in `space0` and list its four console words in a trailing comment.
+The build emits the interface in register order and marks comparison samplers from their declaration type.
+
 The `.views` structure views follow, as for any replacement. Take the indices and samplers from the translation
 of the program changed so that it translates (the "Starting text" of `07c93bfb77fecebb.compute.hlsl` says how); the
 `shader does not translate: its replacement's interface is made ...` line prints the interface made.
