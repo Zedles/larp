@@ -218,6 +218,7 @@ pub(super) unsafe fn butterfly_block_avx2_fma(
     }
 }
 
+#[cfg(test)]
 pub(super) fn accumulate_complex_mul_scalar(
     acc_re: &mut [f32],
     acc_im: &mut [f32],
@@ -240,7 +241,7 @@ pub(super) fn accumulate_complex_mul_scalar(
     }
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(test, target_arch = "x86_64"))]
 #[target_feature(enable = "avx2,fma")]
 pub(super) unsafe fn accumulate_complex_mul_avx2_fma(
     acc_re: &mut [f32],
