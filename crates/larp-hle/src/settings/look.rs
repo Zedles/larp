@@ -126,26 +126,229 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
     ),
 ];
 
-/// The untested options' tabs, by their keys.
-const UNTESTED_TABS: [&str; 4] = ["look.tab.quality", "look.tab.shadows", "look.tab.textures", "look.tab.water"];
+/// The untested options' structured layout: tab, then its CPU/GPU sections and ordered keys.
+const UNTESTED_LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
+    (
+        "look.tab.quality",
+        &[
+            ("look.section.presets", &["+graphics_preset"]),
+            (
+                "look.section.cpu_world",
+                &[
+                    "object_detail_distance",
+                    "small_cull_threshold",
+                    "grass_lod",
+                    "vehicle_hd_count",
+                    "vehicle_lod_bias",
+                    "imposter_quality",
+                    "tree_quality",
+                    "tree_tessellation_enabled",
+                    "tessellation",
+                ],
+            ),
+            (
+                "look.section.cpu_physics",
+                &[
+                    "damage_models_enabled",
+                    "hair_simulation_quality",
+                    "hair_gpu_memory_budget",
+                    "fur_display_quality",
+                    "particle_quality",
+                    "decal_quality",
+                    "deepsurface_quality",
+                ],
+            ),
+            (
+                "look.section.gpu_lighting",
+                &[
+                    "global_illumination_quality",
+                    "lighting_quality",
+                    "reflection_quality",
+                    "mirror_quality",
+                    "ssro_sample_count",
+                    "subsurface_scatter_quality",
+                    "alpha_transmission",
+                    "pom_quality",
+                    "timecycle_quality",
+                    "lens_flares_screen_res_div_exponent",
+                ],
+            ),
+            (
+                "look.section.untested_engine",
+                &[
+                    "async_compute_enabled",
+                    "transfer_queues_enabled",
+                    "vrs_enabled",
+                    "map_msaa",
+                    "desired_fps",
+                    "graphics_quality_preset",
+                    "texture_quality",
+                    "sharpen_intensity",
+                ],
+            ),
+        ],
+    ),
+    (
+        "look.tab.shadows",
+        &[
+            (
+                "look.section.rt_bvh",
+                &[
+                    "bvh_quality",
+                    "rt_directional_shadows",
+                    "rt_local_shadows",
+                    "rt_lod_light_shadows",
+                    "rt_dynamic_shadows",
+                ],
+            ),
+            (
+                "look.section.raster_shadows",
+                &[
+                    "directional_shadow_quality",
+                    "local_shadow_quality",
+                    "shadow_soft_shadows",
+                    "shadow_grass_shadows",
+                    "shadow_alpha_shadow_quality",
+                    "shadow_alpha_tinted_shadows",
+                    "shadow_long_shadows",
+                    "shadow_particle_shadows",
+                    "directional_screen_space_shadow_quality",
+                    "world_height_shadow_quality",
+                ],
+            ),
+        ],
+    ),
+    (
+        "look.tab.textures",
+        &[
+            (
+                "look.section.tex_streaming",
+                &[
+                    "texture_streaming_quality",
+                    "texture_upgrades_a_frame",
+                    "texture_level_bias",
+                    "decoration_texture_shift",
+                    "people_texture_limit",
+                    "people_props_texture_limit",
+                    "vehicle_texture_limit",
+                    "weapon_texture_limit",
+                ],
+            ),
+            (
+                "look.section.tex_lod",
+                &[
+                    "texture_distance_all",
+                    "texture_distance_high_mat",
+                    "texture_distance_medium_mat",
+                    "texture_distance_low_mat",
+                    "texture_distance_buildings",
+                    "texture_distance_objects",
+                    "texture_distance_hd_models",
+                    "texture_distance_lone_hd",
+                    "texture_distance_distant",
+                    "texture_distance_far_1",
+                    "texture_distance_far_2",
+                    "texture_distance_far_3",
+                    "texture_distance_far_4",
+                ],
+            ),
+        ],
+    ),
+    (
+        "look.tab.water",
+        &[
+            (
+                "look.section.water",
+                &[
+                    "water_quality",
+                    "water_lighting_quality",
+                    "water_reflection_res_x",
+                    "water_reflection_res_y",
+                    "water_reflection_ssr",
+                    "water_simulation_quality",
+                    "water_surface_wave_sim_quality",
+                    "water_tessellation_quality",
+                ],
+            ),
+            (
+                "look.section.volumetrics",
+                &[
+                    "volumetrics_quality",
+                    "volumetrics_lighting_quality",
+                    "volumetrics_raymarch_resolution_unclamped",
+                ],
+            ),
+        ],
+    ),
+];
 
-fn untested_tab(key: &str) -> usize {
-    if key.contains("shadow") || key.starts_with("rt_") {
-        1
-    } else if key.starts_with("water") || key.starts_with("volumetrics") {
-        3
-    } else if key.starts_with("tex_")
-        || key.contains("lod")
-        || key.contains("texture")
-        || key.contains("mip")
-        || key.contains("cull")
-        || key.contains("decoration")
-        || key == "object_detail_distance"
-    {
-        2
-    } else {
-        0
+/// Position of an untested setting in [`UNTESTED_LAYOUT`] for classic-menu sorting.
+pub(super) fn untested_order(key: &str) -> usize {
+    let mut idx = 0usize;
+    for (_, sections) in UNTESTED_LAYOUT {
+        for (_, keys) in *sections {
+            for &k in *keys {
+                if !k.starts_with(['+', '*']) {
+                    if k == key {
+                        return idx;
+                    }
+                    idx += 1;
+                }
+            }
+        }
     }
+    usize::MAX
+}
+
+#[cfg(test)]
+fn untested_tab(key: &str) -> usize {
+    for (ti, (_, sections)) in UNTESTED_LAYOUT.iter().enumerate() {
+        for (_, keys) in *sections {
+            if keys.contains(&key) {
+                return ti;
+            }
+        }
+    }
+    0
+}
+
+fn star_item(k: &str) -> Option<Item> {
+    match k {
+        "*style" => Some(Item::Style),
+        "*see" => Some(Item::See),
+        "*text" => Some(Item::Text),
+        "*heap" => Some(Item::Heap),
+        "*restart" => Some(Item::Restart),
+        "*export" => Some(Item::Export),
+        "*import" => Some(Item::Import),
+        "*keyboard_driving" => Some(Item::KeyboardDriving),
+        "*console" => Some(Item::Console),
+        _ => None,
+    }
+}
+
+fn push_layout_item(
+    k: &str,
+    page: Page,
+    s: &State,
+    find: &impl Fn(&str) -> Option<usize>,
+    placed: &mut [bool],
+) -> Option<Item> {
+    if let Some(item) = star_item(k) {
+        return Some(item);
+    }
+    if let Some(key) = k.strip_prefix('+') {
+        let idx = super::extra::start(key);
+        debug_assert!(
+            idx.is_some() && larp_game::settings::SETTINGS.iter().all(|s| s.key != key),
+            "unknown or non-marker start key {k}"
+        );
+        return idx.map(Item::Start);
+    }
+    debug_assert!(!k.starts_with('*'), "unknown marker {k}");
+    let o = find(k).filter(|&o| s.opts[o].def.page == page)?;
+    placed[o] = true;
+    Some(Item::Opt(o))
 }
 
 /// The tabs with the options there are, every option in one of them.
@@ -162,41 +365,7 @@ fn tabs(s: &State) -> Vec<Tab> {
                     title,
                     items: keys
                         .iter()
-                        .filter_map(|&k| {
-                            if k == "*style" {
-                                return Some(Item::Style);
-                            }
-                            if k == "*see" {
-                                return Some(Item::See);
-                            }
-                            if k == "*text" {
-                                return Some(Item::Text);
-                            }
-                            if k == "*heap" {
-                                return Some(Item::Heap);
-                            }
-                            if k == "*restart" {
-                                return Some(Item::Restart);
-                            }
-                            if k == "*export" {
-                                return Some(Item::Export);
-                            }
-                            if k == "*import" {
-                                return Some(Item::Import);
-                            }
-                            if k == "*keyboard_driving" {
-                                return Some(Item::KeyboardDriving);
-                            }
-                            if let Some(key) = k.strip_prefix('+') {
-                                return super::extra::start(key).map(Item::Start);
-                            }
-                            if k == "*console" {
-                                return Some(Item::Console);
-                            }
-                            let o = find(k).filter(|&o| s.opts[o].def.page == Page::Picture)?;
-                            placed[o] = true;
-                            Some(Item::Opt(o))
-                        })
+                        .filter_map(|&k| push_layout_item(k, Page::Picture, s, &find, &mut placed))
                         .collect(),
                 })
                 .collect(),
@@ -208,15 +377,37 @@ fn tabs(s: &State) -> Vec<Tab> {
         .map(Item::Opt)
         .collect();
     tabs[0].sections.push(Section { title: "look.section.other", items: other });
-    let mut untested: Vec<Vec<Item>> = vec![Vec::new(); UNTESTED_TABS.len()];
-    for (o, opt) in s.opts.iter().enumerate() {
-        if opt.def.page == Page::Untested {
-            untested[untested_tab(opt.def.key)].push(Item::Opt(o));
-        }
+
+    let untested_start = tabs.len();
+    for (name, sections) in UNTESTED_LAYOUT {
+        tabs.push(Tab {
+            name,
+            sections: sections
+                .iter()
+                .map(|(title, keys)| Section {
+                    title,
+                    items: keys
+                        .iter()
+                        .filter_map(|&k| push_layout_item(k, Page::Untested, s, &find, &mut placed))
+                        .collect(),
+                })
+                .collect(),
+        });
     }
-    for (name, items) in UNTESTED_TABS.iter().zip(untested) {
-        tabs.push(Tab { name, sections: vec![Section { title: "look.section.untested", items }] });
+    // Any future untested options not explicitly named in UNTESTED_LAYOUT.
+    let extra_untested: Vec<Item> = (0..s.opts.len())
+        .filter(|&o| !placed[o] && s.opts[o].def.page == Page::Untested)
+        .map(Item::Opt)
+        .collect();
+    if !extra_untested.is_empty()
+        && let Some(engine_sec) = tabs[untested_start]
+            .sections
+            .iter_mut()
+            .find(|sec| sec.title == "look.section.untested_engine")
+    {
+        engine_sec.items.extend(extra_untested);
     }
+
     for t in &mut tabs {
         t.sections.retain(|s| !s.items.is_empty());
     }
@@ -851,7 +1042,7 @@ fn view(s: &State) -> View {
         }
         None => (String::new(), String::new(), Vec::new(), Vec::new()),
     };
-    if tabs[tab].sections.iter().any(|s| s.title == "look.section.untested") {
+    if UNTESTED_LAYOUT.iter().any(|(name, _)| *name == tabs[tab].name) {
         notes.push(format!("\t{}", t("menu.page_about.untested")));
     }
     let foot_note = match &s.menu.note {
@@ -1746,8 +1937,141 @@ mod tests {
         assert_eq!(untested_tab("rt_local_shadows"), 1);
         assert_eq!(untested_tab("water_quality"), 3);
         assert_eq!(untested_tab("texture_distance_hd_models"), 2);
-        assert_eq!(untested_tab("object_detail_distance"), 2);
+        assert_eq!(untested_tab("object_detail_distance"), 0);
         assert_eq!(untested_tab("lighting_quality"), 0);
+    }
+
+    fn validate_layout_table(
+        layout_name: &str,
+        layout: &[(&str, &[(&str, &[&str])])],
+        expected_page: Page,
+    ) -> Vec<&'static str> {
+        let mut seen = Vec::new();
+        let mut seen_markers = Vec::new();
+        for (_, sections) in layout {
+            for (_, keys) in *sections {
+                for &k in *keys {
+                    if let Some(start_key) = k.strip_prefix('+') {
+                        assert!(
+                            super::super::extra::start(start_key).is_some(),
+                            "unknown start marker {k} in {layout_name}"
+                        );
+                        assert!(
+                            larp_game::settings::SETTINGS.iter().all(|s| s.key != start_key),
+                            "marker {k} in {layout_name} points to non-marker setting {start_key}"
+                        );
+                        assert!(
+                            !seen_markers.contains(&k),
+                            "marker {k} placed twice in {layout_name}"
+                        );
+                        seen_markers.push(k);
+                        continue;
+                    }
+                    if k.starts_with('*') {
+                        assert!(
+                            star_item(k).is_some(),
+                            "unknown marker {k} in {layout_name}"
+                        );
+                        assert!(
+                            !seen_markers.contains(&k),
+                            "marker {k} placed twice in {layout_name}"
+                        );
+                        seen_markers.push(k);
+                        continue;
+                    }
+                    assert!(!seen.iter().any(|&s| s == k), "setting {k} placed twice in {layout_name}");
+                    let setting = larp_game::settings::SETTINGS
+                        .iter()
+                        .find(|s| s.key == k)
+                        .unwrap_or_else(|| panic!("unknown key {k} in {layout_name}"));
+                    assert_eq!(
+                        setting.page, expected_page,
+                        "key {k} in {layout_name} belongs to {:?}, expected {:?}",
+                        setting.page, expected_page
+                    );
+                    seen.push(setting.key);
+                }
+            }
+        }
+        seen
+    }
+
+    #[test]
+    fn every_tested_key_in_layout_resolves_to_a_picture_setting_or_marker() {
+        validate_layout_table("LAYOUT", LAYOUT, Page::Picture);
+    }
+
+    #[test]
+    fn every_untested_setting_is_explicitly_placed_once_in_untested_layout() {
+        let seen = validate_layout_table("UNTESTED_LAYOUT", UNTESTED_LAYOUT, Page::Untested);
+        for s in larp_game::settings::SETTINGS.iter().filter(|s| s.page == Page::Untested) {
+            assert!(seen.contains(&s.key), "untested setting {} missing from UNTESTED_LAYOUT", s.key);
+        }
+    }
+
+    #[test]
+    fn tabs_place_all_layout_and_untested_items() {
+        let opts = larp_game::settings::SETTINGS
+            .iter()
+            .map(|def| super::super::Opt {
+                def,
+                wanted: None,
+                running: None,
+                queued: None,
+                title: None,
+                env: None,
+            })
+            .collect();
+        let s = State {
+            path: std::path::PathBuf::new(),
+            file: super::super::file::File::parse(""),
+            opts,
+            menu: super::super::menu::Menu::default(),
+            manager: None,
+            live: false,
+            applied: false,
+        };
+        let built = tabs(&s);
+        let placed_opts: usize = built
+            .iter()
+            .flat_map(|t| t.sections.iter())
+            .flat_map(|sec| sec.items.iter())
+            .filter(|item| matches!(item, Item::Opt(_)))
+            .count();
+        assert_eq!(placed_opts, larp_game::settings::SETTINGS.len());
+    }
+
+    #[test]
+    #[should_panic(expected = "unknown key bogus_setting_key in TEST_LAYOUT")]
+    fn layout_validator_rejects_unknown_setting_key() {
+        let bad: &[(&str, &[(&str, &[&str])])] = &[("look.tab.display", &[("look.section.output", &["bogus_setting_key"])])];
+        validate_layout_table("TEST_LAYOUT", bad, Page::Picture);
+    }
+
+    #[test]
+    #[should_panic(expected = "unknown start marker +nonexistent_preset in TEST_LAYOUT")]
+    fn layout_validator_rejects_unknown_plus_marker() {
+        let bad: &[(&str, &[(&str, &[&str])])] = &[("look.tab.quality", &[("look.section.presets", &["+nonexistent_preset"])])];
+        validate_layout_table("TEST_LAYOUT", bad, Page::Untested);
+    }
+
+    #[test]
+    #[should_panic(expected = "unknown start marker +taa in TEST_LAYOUT")]
+    fn layout_validator_rejects_plus_marker_for_non_marker_setting() {
+        let bad: &[(&str, &[(&str, &[&str])])] = &[("look.tab.upscaling", &[("look.section.detail", &["+taa"])])];
+        validate_layout_table("TEST_LAYOUT", bad, Page::Picture);
+    }
+
+    #[test]
+    fn untested_order_follows_cpu_gpu_layout() {
+        assert!(untested_order("object_detail_distance") < untested_order("global_illumination_quality"));
+        assert!(untested_order("global_illumination_quality") < untested_order("bvh_quality"));
+        assert!(untested_order("bvh_quality") < untested_order("directional_shadow_quality"));
+        assert!(untested_order("directional_shadow_quality") < untested_order("texture_streaming_quality"));
+        assert!(untested_order("texture_streaming_quality") < untested_order("texture_distance_all"));
+        assert!(untested_order("texture_distance_all") < untested_order("water_quality"));
+        assert!(untested_order("water_quality") < untested_order("volumetrics_quality"));
+        assert_eq!(untested_order("nonexistent_setting"), usize::MAX);
     }
 
     #[test]

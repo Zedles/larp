@@ -437,20 +437,30 @@ pub(super) fn apply_performance_preset(s: &mut State) {
     }
 
     if !had_backup {
-        for &(index, key, _) in &targets {
-            let opt = &s.opts[index];
-            let previous = opt.wanted.map_or_else(
-                || "default".to_owned(),
-                |i| opt.def.choices[i].text.to_owned(),
-            );
-            menu::set_value(s, &performance_backup_key(key), Some(&previous));
-        }
-        menu::set_value(s, PERFORMANCE_BACKUP_MARKER, Some("1"));
+        let backups: Vec<(String, String)> = targets
+            .iter()
+            .map(|&(index, key, _)| {
+                let opt = &s.opts[index];
+                let previous = opt.wanted.map_or_else(
+                    || "default".to_owned(),
+                    |i| opt.def.choices[i].text.to_owned(),
+                );
+                (performance_backup_key(key), previous)
+            })
+            .collect();
+        let mut updates: Vec<(&str, Option<&str>)> = backups
+            .iter()
+            .map(|(k, v)| (k.as_str(), Some(v.as_str())))
+            .collect();
+        updates.push((PERFORMANCE_BACKUP_MARKER, Some("1")));
+        menu::set_values(s, &updates);
     }
 
-    for (index, _, value) in targets {
-        menu::change(s, index, value);
-    }
+    let changes: Vec<(usize, super::Pick)> = targets
+        .into_iter()
+        .map(|(index, _, value)| (index, value))
+        .collect();
+    menu::change_many(s, &changes);
     s.menu.note = Some(larp_core::i18n::text("look.preset.performance.applied").to_owned());
 }
 
@@ -470,13 +480,17 @@ pub(super) fn restore_performance_preset(s: &mut State) {
         })
         .collect();
 
-    for (index, value) in previous {
-        menu::change(s, index, value);
-    }
-    for &(key, _) in PERFORMANCE_SETTINGS {
-        menu::set_value(s, &performance_backup_key(key), None);
-    }
-    menu::set_value(s, PERFORMANCE_BACKUP_MARKER, None);
+    menu::change_many(s, &previous);
+    let clear_keys: Vec<String> = PERFORMANCE_SETTINGS
+        .iter()
+        .map(|&(key, _)| performance_backup_key(key))
+        .collect();
+    let mut clears: Vec<(&str, Option<&str>)> = clear_keys
+        .iter()
+        .map(|k| (k.as_str(), None))
+        .collect();
+    clears.push((PERFORMANCE_BACKUP_MARKER, None));
+    menu::set_values(s, &clears);
     s.menu.note = Some(larp_core::i18n::text("look.preset.performance.restored").to_owned());
 }
 

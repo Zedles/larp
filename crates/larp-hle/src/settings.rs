@@ -623,11 +623,29 @@ pub fn console_from_command_line(given: bool) {
     CONSOLE_FROM_COMMAND_LINE.store(given, Ordering::Relaxed);
 }
 
+#[cfg(test)]
+thread_local! {
+    static SAVE_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn reset_save_count() {
+    SAVE_COUNT.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+fn save_count() -> usize {
+    SAVE_COUNT.with(std::cell::Cell::get)
+}
+
 /// Writes the file's text, through a new file put in its place.
 fn save(path: &Path, text: &str) -> std::io::Result<()> {
     let new = path.with_extension("ini.new");
     std::fs::write(&new, text)?;
-    std::fs::rename(&new, path)
+    std::fs::rename(&new, path)?;
+    #[cfg(test)]
+    SAVE_COUNT.with(|c| c.set(c.get() + 1));
+    Ok(())
 }
 
 /// Reads the settings file at `path`, writing it with its defaults first

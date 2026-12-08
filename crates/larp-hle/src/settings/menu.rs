@@ -193,18 +193,25 @@ pub(super) fn value(s: &State, key: &str) -> Option<String> {
     }
 }
 
-/// A value of the menu's own file set (`None`: taken out) and the file written.
-pub(super) fn set_value(s: &mut State, key: &str, to: Option<&str>) {
+/// Multiple values of the menu's own file set (`None`: taken out) and written once.
+pub(super) fn set_values(s: &mut State, updates: &[(&str, Option<&str>)]) {
     let mut v = values(s);
-    match to {
-        Some(to) => v.insert(key.to_owned(), to.to_owned()),
-        None => v.remove(key),
-    };
+    for &(key, to) in updates {
+        match to {
+            Some(to) => v.insert(key.to_owned(), to.to_owned()),
+            None => v.remove(key),
+        };
+    }
     let text: String = v.iter().map(|(k, x)| format!("{k} = {x}\n")).collect();
     s.menu.values = Some(v);
     if let Err(e) = save(&super::menu_path(&s.path), &text) {
         println!("settings       menu: menu file not written ({e})");
     }
+}
+
+/// A value of the menu's own file set (`None`: taken out) and the file written.
+pub(super) fn set_value(s: &mut State, key: &str, to: Option<&str>) {
+    set_values(s, &[(key, to)]);
 }
 
 /// Whether the classic panel is shown: it is unless the menu file asks for the new look.
@@ -264,6 +271,9 @@ fn on_page(s: &State, page: usize) -> Vec<usize> {
     let mut list: Vec<usize> = (0..s.opts.len())
         .filter(|&i| s.opts[i].def.page == target)
         .collect();
+    if page == TAB_UNTESTED {
+        list.sort_by_key(|&i| super::look::untested_order(s.opts[i].def.key));
+    }
     // The first page ends with the menu's style (the way to the new look) and
     // the export and import of the settings.
     if page == TAB_PICTURE {
@@ -868,23 +878,12 @@ fn act_on_controls(s: &mut State, act: u32) {
     keep_cursor_in_view(s);
 }
 
-/// The file's value of option `o` becomes `to`: written to the file at
-/// once, and given to the title at once or at the next start.
-pub(super) fn change(s: &mut State, o: usize, to: Pick) {
-    let opt = &mut s.opts[o];
-    if opt.wanted == to {
-        return;
-    }
-    let (was, def) = (opt.text(opt.wanted), opt.def);
+fn stage_opt_change(opt: &mut super::Opt, file: &mut file::File, live: bool, to: Pick) -> String {
+    let def = opt.def;
     opt.wanted = to;
     let text = to.map_or("default", |i| def.choices[i].text);
-    s.file.set(def.key, text, def.page);
-    let saved = match save(&s.path, &s.file.text()) {
-        Ok(()) => format!("written to {}", s.path.display()),
-        Err(e) => format!("not written to {} ({e})", s.path.display()),
-    };
-    let opt = &mut s.opts[o];
-    let when = match opt.when(s.live) {
+    file.set(def.key, text, def.page);
+    match opt.when(live) {
         w @ (When::Now | When::Reset) if !def.target.in_block() => {
             opt.running = to;
             super::ours(def.target, to.map(|i| def.choices[i].value));
@@ -906,12 +905,51 @@ pub(super) fn change(s: &mut State, o: usize, to: Pick) {
             .to_owned()
         }
         When::Start(why) => format!("at the next start ({why})"),
+    }
+}
+
+/// Applies a batch of option changes, writes the settings file once, and
+/// forwards every live/queued update identically to [`change`]. Returns how
+/// many options changed.
+pub(super) fn change_many(s: &mut State, changes: &[(usize, Pick)]) -> usize {
+    let mut changed = 0usize;
+    for &(o, to) in changes {
+        let opt = &mut s.opts[o];
+        if opt.wanted == to {
+            continue;
+        }
+        changed += 1;
+        let _ = stage_opt_change(opt, &mut s.file, s.live, to);
+    }
+    if changed == 0 {
+        return 0;
+    }
+    let saved = match save(&s.path, &s.file.text()) {
+        Ok(()) => format!("written to {}", s.path.display()),
+        Err(e) => format!("not written to {} ({e})", s.path.display()),
+    };
+    println!("settings       menu: applied {changed} batched option changes; {saved}");
+    changed
+}
+
+/// The file's value of option `o` becomes `to`: written to the file at
+/// once, and given to the title at once or at the next start.
+pub(super) fn change(s: &mut State, o: usize, to: Pick) {
+    let opt = &mut s.opts[o];
+    if opt.wanted == to {
+        return;
+    }
+    let (was, def) = (opt.text(opt.wanted), opt.def);
+    let when = stage_opt_change(opt, &mut s.file, s.live, to);
+    let saved = match save(&s.path, &s.file.text()) {
+        Ok(()) => format!("written to {}", s.path.display()),
+        Err(e) => format!("not written to {} ({e})", s.path.display()),
     };
     println!(
         "settings       menu: {} {} -> {}, {when}; {saved}",
         def.key,
         was,
-        opt.text(to)
+        s.opts[o].text(to)
     );
 }
 
@@ -1392,6 +1430,242 @@ fn show_classic(s: &State) {
         columns: COLUMNS,
         rows,
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_state(dir: &std::path::Path) -> State {
+        std::fs::create_dir_all(dir).unwrap();
+        let settings_path = dir.join("settings.ini");
+        let default_ini = file::default_text();
+        std::fs::write(&settings_path, &default_ini).unwrap();
+        let file = file::File::parse(&default_ini);
+        let opts = larp_game::settings::SETTINGS
+            .iter()
+            .map(|def| super::super::Opt {
+                def,
+                wanted: None,
+                running: None,
+                queued: None,
+                title: None,
+                env: None,
+            })
+            .collect();
+        State {
+            path: settings_path,
+            file,
+            opts,
+            menu: Menu::default(),
+            manager: None,
+            live: false,
+            applied: false,
+        }
+    }
+
+    #[test]
+    fn set_values_updates_and_removes_multiple_keys_in_one_write() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("larp-menu-set-values-{}-{stamp}", std::process::id()));
+        let mut s = test_state(&dir);
+
+        set_values(&mut s, &[("a", Some("1")), ("b", Some("2")), ("c", Some("3"))]);
+        assert_eq!(value(&s, "a").as_deref(), Some("1"));
+        assert_eq!(value(&s, "b").as_deref(), Some("2"));
+        assert_eq!(value(&s, "c").as_deref(), Some("3"));
+
+        set_values(&mut s, &[("a", Some("10")), ("b", None), ("d", Some("4"))]);
+        assert_eq!(value(&s, "a").as_deref(), Some("10"));
+        assert_eq!(value(&s, "b"), None);
+        assert_eq!(value(&s, "c").as_deref(), Some("3"));
+        assert_eq!(value(&s, "d").as_deref(), Some("4"));
+
+        let disk = std::fs::read_to_string(super::super::menu_path(&s.path)).unwrap();
+        assert_eq!(disk, "a = 10\nc = 3\nd = 4\n");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn change_many_batches_file_writes_and_skips_unchanged_options() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("larp-menu-change-many-{}-{stamp}", std::process::id()));
+        let mut s = test_state(&dir);
+
+        let lod_idx = s.opts.iter().position(|o| o.def.key == "object_detail_distance").unwrap();
+        let water_idx = s.opts.iter().position(|o| o.def.key == "water_quality").unwrap();
+        let lod_half = super::super::parse(s.opts[lod_idx].def, "0.5").unwrap();
+        let water_low = super::super::parse(s.opts[water_idx].def, "low").unwrap();
+
+        assert_eq!(change_many(&mut s, &[(lod_idx, None), (water_idx, None)]), 0);
+        assert_eq!(change_many(&mut s, &[(lod_idx, lod_half), (water_idx, water_low)]), 2);
+        assert_eq!(change_many(&mut s, &[(lod_idx, lod_half), (water_idx, None)]), 1);
+
+        let disk = std::fs::read_to_string(&s.path).unwrap();
+        assert!(disk.contains("object_detail_distance = 0.5"));
+        assert!(disk.contains("water_quality = default"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn change_many_live_state_matches_change_semantics_and_requeues_default_taa() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir_batch = std::env::temp_dir().join(format!(
+            "larp-menu-change-many-live-batch-{}-{stamp}",
+            std::process::id()
+        ));
+        let dir_single = std::env::temp_dir().join(format!(
+            "larp-menu-change-many-live-single-{}-{stamp}",
+            std::process::id()
+        ));
+        let mut s_batch = test_state(&dir_batch);
+        let mut s_single = test_state(&dir_single);
+        s_batch.live = true;
+        s_single.live = true;
+
+        let opt_idx = |s: &State, key: &str| s.opts.iter().position(|o| o.def.key == key).unwrap();
+        let parse_pick = |s: &State, idx: usize, raw: &str| {
+            super::super::parse(s.opts[idx].def, raw).unwrap()
+        };
+
+        let sharpen_idx = opt_idx(&s_batch, "upscaler_sharpening");
+        let lod_idx = opt_idx(&s_batch, "object_detail_distance");
+        let shadow_idx = opt_idx(&s_batch, "shadow_soft_shadows");
+        let res_idx = opt_idx(&s_batch, "resolution");
+        let upscaler_idx = opt_idx(&s_batch, "upscaler");
+        let taa_idx = opt_idx(&s_batch, "taa");
+
+        let sharpen_half = parse_pick(&s_batch, sharpen_idx, "0.5");
+        let lod_half = parse_pick(&s_batch, lod_idx, "0.5");
+        let shadow_high = parse_pick(&s_batch, shadow_idx, "high");
+        let res_1080p = parse_pick(&s_batch, res_idx, "1920x1080");
+        let upscaler_fsr = parse_pick(&s_batch, upscaler_idx, "fsr");
+        let upscaler_dlss = parse_pick(&s_batch, upscaler_idx, "dlss");
+        let taa_on = parse_pick(&s_batch, taa_idx, "1");
+
+        // Batch When::Now (both layer-owned and block-backed), When::Reset, When::Start,
+        // and an upscaler change alongside default TAA (None).
+        let batch = [
+            (sharpen_idx, sharpen_half),
+            (lod_idx, lod_half),
+            (shadow_idx, shadow_high),
+            (res_idx, res_1080p),
+            (upscaler_idx, upscaler_fsr),
+            (taa_idx, None),
+        ];
+
+        QUEUED.store(false, std::sync::atomic::Ordering::Release);
+        super::super::reset_save_count();
+        let changed = change_many(&mut s_batch, &batch);
+        assert_eq!(changed, 5);
+        assert_eq!(super::super::save_count(), 1);
+        assert!(QUEUED.load(std::sync::atomic::Ordering::Acquire));
+
+        assert_eq!(s_batch.opts[sharpen_idx].wanted, sharpen_half);
+        assert_eq!(s_batch.opts[sharpen_idx].running, sharpen_half);
+        assert_eq!(s_batch.opts[sharpen_idx].queued, None);
+        assert!((larp_gpu::sharpen::strength() - 0.5).abs() < 1e-6);
+
+        assert_eq!(s_batch.opts[lod_idx].wanted, lod_half);
+        assert_eq!(s_batch.opts[lod_idx].running, None);
+        assert_eq!(s_batch.opts[lod_idx].queued, Some(lod_half));
+
+        assert_eq!(s_batch.opts[shadow_idx].wanted, shadow_high);
+        assert_eq!(s_batch.opts[shadow_idx].running, None);
+        assert_eq!(s_batch.opts[shadow_idx].queued, Some(shadow_high));
+
+        assert_eq!(s_batch.opts[res_idx].wanted, res_1080p);
+        assert_eq!(s_batch.opts[res_idx].running, None);
+        assert_eq!(s_batch.opts[res_idx].queued, None);
+
+        assert_eq!(s_batch.opts[upscaler_idx].wanted, upscaler_fsr);
+        assert_eq!(s_batch.opts[taa_idx].wanted, None);
+        assert_eq!(s_batch.opts[taa_idx].running, None);
+        assert_eq!(s_batch.opts[taa_idx].queued, None);
+
+        QUEUED.store(false, std::sync::atomic::Ordering::Release);
+        larp_gpu::sharpen::ask(0.0);
+        super::super::reset_save_count();
+        for &(idx, pick) in &batch {
+            change(&mut s_single, idx, pick);
+        }
+        assert_eq!(super::super::save_count(), 5);
+        assert!(QUEUED.load(std::sync::atomic::Ordering::Acquire));
+        assert!((larp_gpu::sharpen::strength() - 0.5).abs() < 1e-6);
+
+        for (batch_opt, single_opt) in s_batch.opts.iter().zip(s_single.opts.iter()) {
+            assert_eq!(
+                batch_opt.wanted, single_opt.wanted,
+                "wanted mismatch for {}",
+                batch_opt.def.key
+            );
+            assert_eq!(
+                batch_opt.running, single_opt.running,
+                "running mismatch for {}",
+                batch_opt.def.key
+            );
+            assert_eq!(
+                batch_opt.queued, single_opt.queued,
+                "queued mismatch for {}",
+                batch_opt.def.key
+            );
+        }
+        assert_eq!(
+            std::fs::read_to_string(&s_batch.path).unwrap(),
+            std::fs::read_to_string(&s_single.path).unwrap()
+        );
+
+        // Verify an explicit TAA override in the same batch matches sequential change() semantics.
+        let override_batch = [(upscaler_idx, upscaler_dlss), (taa_idx, taa_on)];
+        super::super::reset_save_count();
+        assert_eq!(change_many(&mut s_batch, &override_batch), 2);
+        assert_eq!(super::super::save_count(), 1);
+        for &(idx, pick) in &override_batch {
+            change(&mut s_single, idx, pick);
+        }
+        assert_eq!(s_batch.opts[taa_idx].wanted, taa_on);
+        assert_eq!(s_batch.opts[taa_idx].queued, Some(taa_on));
+        assert_eq!(s_batch.opts[taa_idx].wanted, s_single.opts[taa_idx].wanted);
+        assert_eq!(s_batch.opts[taa_idx].running, s_single.opts[taa_idx].running);
+        assert_eq!(s_batch.opts[taa_idx].queued, s_single.opts[taa_idx].queued);
+        assert_eq!(
+            std::fs::read_to_string(&s_batch.path).unwrap(),
+            std::fs::read_to_string(&s_single.path).unwrap()
+        );
+
+        QUEUED.store(false, std::sync::atomic::Ordering::Release);
+        larp_gpu::sharpen::ask(0.0);
+        larp_gpu::dlss::ask_upscaler(None);
+        std::fs::remove_dir_all(&dir_batch).unwrap();
+        std::fs::remove_dir_all(&dir_single).unwrap();
+    }
+
+    #[test]
+    fn classic_untested_page_follows_untested_order() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("larp-menu-untested-order-{}-{stamp}", std::process::id()));
+        let s = test_state(&dir);
+
+        let list = on_page(&s, TAB_UNTESTED);
+        let orders: Vec<usize> = list
+            .iter()
+            .map(|&i| super::super::look::untested_order(s.opts[i].def.key))
+            .collect();
+        assert!(orders.windows(2).all(|w| w[0] < w[1]));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }
 
 #[cfg(test)]
