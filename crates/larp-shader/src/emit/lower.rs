@@ -8659,17 +8659,28 @@ impl<'a> Lower<'a> {
                 };
                 let r = self.s.m.bin(c, Bin::Add, a, b);
                 let carry = if name == "s_add_u32" {
-                    Some(self.s.m.cmp(c, pred::IULT, r, a))
+                    self.s.m.cmp(c, pred::IULT, r, a)
                 } else {
-                    None
+                    // Signed overflow: both operands' signs differ from the result's.
+                    let x = self.s.m.bin(c, Bin::Xor, a, r);
+                    let y = self.s.m.bin(c, Bin::Xor, b, r);
+                    self.sign_set(c, x, y)
                 };
-                (r, carry)
+                (r, Some(carry))
             }
             "s_sub_u32" | "s_sub_i32" => {
                 let (a, b) = (src32(self, 0)?, src32(self, 1)?);
                 let r = self.s.m.bin(c, Bin::Sub, a, b);
-                let carry = (name == "s_sub_u32").then(|| self.s.m.cmp(c, pred::IULT, a, b));
-                (r, carry)
+                let carry = if name == "s_sub_u32" {
+                    self.s.m.cmp(c, pred::IULT, a, b)
+                } else {
+                    // Signed overflow: the operands' signs differ and the
+                    // result's differs from the first's.
+                    let x = self.s.m.bin(c, Bin::Xor, a, b);
+                    let y = self.s.m.bin(c, Bin::Xor, a, r);
+                    self.sign_set(c, x, y)
+                };
+                (r, Some(carry))
             }
             "s_addc_u32" | "s_subb_u32" => {
                 let (a, b) = (src32(self, 0)?, src32(self, 1)?);
@@ -8832,9 +8843,6 @@ impl<'a> Lower<'a> {
                 {
                     return Ok(());
                 }
-                None if name.starts_with("s_add") || name.starts_with("s_sub") => {
-                    Val::Missing("the carry of a scalar operation")
-                }
                 None => {
                     let z = self.s.m.i32(0);
                     Val::Bit(self.s.m.cmp(c, pred::NE, r, z))
@@ -8843,6 +8851,14 @@ impl<'a> Lower<'a> {
             self.vals.insert(scc, val);
         }
         Ok(())
+    }
+
+    /// Whether the sign bit of `x & y` is set: the signed overflow test of
+    /// `s_add_i32` and `s_sub_i32`, given the operand and result signs XORed.
+    fn sign_set(&mut self, c: usize, x: V, y: V) -> V {
+        let t = self.s.m.bin(c, Bin::And, x, y);
+        let z = self.s.m.i32(0);
+        self.s.m.cmp(c, pred::SLT, t, z)
     }
 
     /// `a + b (+ cin)` or `a - b (- cin)` with the carry (borrow) out, as the
@@ -17663,5 +17679,125 @@ mod quad_read_guarded_tests {
         assert_eq!(pixels[2], 77.0, "true helper lane neighbor must be preserved: {pixels:?}");
         // Pixel (1,1): outside triangle (helper lane) -> render target stays cleared at -1.0.
         assert_eq!(pixels[3], -1.0, "helper pixel outside triangle must not write RT: {pixels:?}");
+    }
+}
+
+/// Golden check of the SCC that `s_add_i32` and `s_sub_i32` emit: with
+/// constant operands, the cleaned-up module of a program that picks 1 or 0
+/// by that SCC and stores it lists exactly as the one that stores the
+/// constant signed overflow (not whether the result is nonzero).
+#[cfg(test)]
+mod scalar_scc_tests {
+    use crate::native::{ComputeIo, HwStage, NativeProgram, RootParam, RootType, StageIo};
+    use crate::{io, ir, resource, structure};
+
+    const S_ADD_I32: u32 = 0x02;
+    const S_SUB_I32: u32 = 0x03;
+    const S_MOV_B32: u32 = 0xBE80_0300;
+    /// The 32-bit literal after the instruction.
+    const LITERAL: u32 = 255;
+    /// Inline constants 1 and 0.
+    const ONE: u32 = 129;
+    const ZERO: u32 = 128;
+
+    const fn sop2(opcode: u32, dst: u32, src0: u32, src1: u32) -> u32 {
+        0x8000_0000 | opcode << 23 | dst << 16 | src1 << 8 | src0
+    }
+
+    /// The listing of the program `make` followed by: s5 = the value it
+    /// left (`s_mov_b32`'s or `s_cselect_b32`'s), stored at the address in s[2:3].
+    fn listing(make: &[u32]) -> String {
+        let mut words = make.to_vec();
+        // v_mov_b32 v0, s2; v1, s3; v2, s5
+        words.extend([0x7E00_0202, 0x7E02_0203, 0x7E04_0205]);
+        // global_store_dword v[0:1], v2, off
+        words.extend([0xDC00_8000 | 0x1C << 18, 125 << 16 | 2 << 8]);
+        words.push(0xBF81_0000);
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 3,
+            layout: vec![RootParam {
+                root: RootType::Constants,
+                table_offset_dwords: 0,
+                sgprs: 4,
+                base_register: 0,
+                user_data: 0,
+                slot: 0,
+            }],
+            used: Vec::new(),
+            io: StageIo::Cs(ComputeIo { rsrc2: 4 << 1, threads: [1, 1, 1] }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+        let stage_io = io::raise(&p, &native).expect("io::raise");
+        super::lower(&super::Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &stage_io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+        })
+        .expect("lower");
+        super::super::shader::LISTING.with(|l| l.take())
+    }
+
+    /// `op s4, a, b` (a and b put in s6 and s7 first), then `s_cselect_b32 s5, 1, 0`.
+    fn picked(op: u32, a: i32, b: i32) -> String {
+        listing(&[
+            S_MOV_B32 | 6 << 16 | LITERAL,
+            a as u32,
+            S_MOV_B32 | 7 << 16 | LITERAL,
+            b as u32,
+            sop2(op, 4, 6, 7),
+            sop2(0x0a, 5, ONE, ZERO),
+        ])
+    }
+
+    #[test]
+    fn emitted_scc_is_the_signed_overflow() {
+        let one = listing(&[S_MOV_B32 | 5 << 16 | ONE]);
+        let zero = listing(&[S_MOV_B32 | 5 << 16 | ZERO]);
+        assert_ne!(one, zero);
+        let cases = [
+            // s_add_i32, overflowing.
+            (S_ADD_I32, i32::MAX, 1, true),
+            (S_ADD_I32, i32::MIN, -1, true),
+            (S_ADD_I32, i32::MAX, i32::MAX, true),
+            (S_ADD_I32, i32::MIN, i32::MIN, true),
+            // s_add_i32, not overflowing: nonzero results among them.
+            (S_ADD_I32, i32::MAX, 0, false),
+            (S_ADD_I32, i32::MIN, i32::MAX, false),
+            (S_ADD_I32, i32::MIN, 1, false),
+            (S_ADD_I32, 1, 2, false),
+            (S_ADD_I32, -1, 1, false),
+            // s_sub_i32, overflowing.
+            (S_SUB_I32, i32::MIN, 1, true),
+            (S_SUB_I32, i32::MAX, -1, true),
+            (S_SUB_I32, 0, i32::MIN, true),
+            (S_SUB_I32, i32::MAX, i32::MIN, true),
+            // s_sub_i32, not overflowing: nonzero results among them.
+            (S_SUB_I32, i32::MIN, 0, false),
+            (S_SUB_I32, i32::MAX, 1, false),
+            (S_SUB_I32, -1, i32::MIN, false),
+            (S_SUB_I32, i32::MIN, i32::MIN, false),
+            (S_SUB_I32, 5, 3, false),
+        ];
+        for (op, a, b, overflow) in cases {
+            let name = if op == S_ADD_I32 { "s_add_i32" } else { "s_sub_i32" };
+            let want = if overflow { &one } else { &zero };
+            let got = picked(op, a, b);
+            assert!(
+                got == *want,
+                "{name} {a}, {b}: SCC should be {}\n--- got\n{got}--- want\n{want}",
+                u8::from(overflow)
+            );
+        }
     }
 }
