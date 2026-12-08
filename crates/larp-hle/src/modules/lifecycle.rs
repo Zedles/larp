@@ -207,7 +207,23 @@ pub extern "system" fn CreateWindowExA(
 /// A top-level window larger than the work area is shrunk to fit, keeping
 /// its proportions, and centred; what it shows is scaled to it (the swap
 /// chain stretches).
+///
+/// The process is per-monitor DPI aware (`apps/larp` `dpi`), so sizes are
+/// physical pixels. A title's size is first scaled by the system's scale,
+/// as Windows scaled the window of a DPI-unaware process, so a window that
+/// fits keeps the size on screen it had before; under `LARP_DPI_SCALED`
+/// the system's DPI reads 96 and nothing changes.
 fn fit(parent: HWND, x: i32, y: i32, width: i32, height: i32) -> (i32, i32, i32, i32) {
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn GetDpiForSystem() -> u32;
+    }
+    let (width, height) = if parent.is_null() {
+        // SAFETY: no arguments.
+        scaled_for(unsafe { GetDpiForSystem() }, width, height)
+    } else {
+        (width, height)
+    };
     let mut area = RECT::default();
     // SAFETY: `area` receives the primary monitor's work area.
     let known =
@@ -221,6 +237,17 @@ fn fit(parent: HWND, x: i32, y: i32, width: i32, height: i32) -> (i32, i32, i32,
     let left = area.left + (area.right - area.left - w) / 2;
     let top = area.top + (area.bottom - area.top - h) / 2;
     (left, top, w, h)
+}
+
+/// `width` x `height` at `dpi` (96 is 100%), rounded; unchanged at 96 or
+/// below, or if either is `CW_USEDEFAULT` (or not positive).
+fn scaled_for(dpi: u32, width: i32, height: i32) -> (i32, i32) {
+    if dpi <= 96 || width <= 0 || height <= 0 {
+        return (width, height);
+    }
+    let scale =
+        |side: i32| ((i64::from(side) * i64::from(dpi) + 48) / 96).min(i64::from(i32::MAX)) as i32;
+    (scale(width), scale(height))
 }
 
 /// `width` x `height` scaled down to fit `area`, or unchanged if it fits
@@ -338,6 +365,31 @@ extern "system" fn window_proc(
     }
     if message == wm::WM_SETFOCUS {
         detach_ime(hwnd);
+    }
+    // Per-monitor aware (`apps/larp` `dpi`), a window is not resized by
+    // Windows when it moves onto a monitor of another scale or its
+    // monitor's scale changes: it is sent this with the size that keeps it
+    // the same on screen. A framed window takes it; a borderless one
+    // (Alt+Enter) is put back over its monitor, whose physical size a
+    // scale change leaves as it is. A console title knows no such message.
+    if message == wm::WM_DPICHANGED {
+        if lparam != 0 && !larp_gpu::keep_borderless(hwnd) {
+            // SAFETY: for this message `lparam` points to the suggested
+            // rectangle; `hwnd` is the window being sent it.
+            unsafe {
+                let to = &*(lparam as *const RECT);
+                wm::SetWindowPos(
+                    hwnd,
+                    std::ptr::null_mut(),
+                    to.left,
+                    to.top,
+                    to.right - to.left,
+                    to.bottom - to.top,
+                    wm::SWP_NOZORDER | wm::SWP_NOACTIVATE,
+                );
+            }
+        }
+        return 0;
     }
     if larp_gpu::alt_enter(hwnd, message, wparam, lparam) {
         return 0;
@@ -555,6 +607,41 @@ pub(crate) fn module() -> HleModule {
             hle_export!(CreateWindowExW),
             hle_export!(CreateWindowExA),
         ],
+    }
+}
+
+#[cfg(test)]
+mod size_tests {
+    use super::{RECT, fit_into, scaled_for};
+
+    #[test]
+    fn a_size_at_200_percent_is_doubled_and_at_100_unchanged() {
+        assert_eq!(scaled_for(192, 1280, 720), (2560, 1440));
+        assert_eq!(scaled_for(96, 1280, 720), (1280, 720));
+    }
+
+    #[test]
+    fn a_size_at_150_percent_is_rounded() {
+        assert_eq!(scaled_for(144, 1280, 721), (1920, 1082));
+    }
+
+    #[test]
+    fn cw_usedefault_is_not_scaled() {
+        let default = i32::MIN; // CW_USEDEFAULT
+        assert_eq!(scaled_for(192, default, default), (default, default));
+    }
+
+    #[test]
+    fn a_scaled_size_bigger_than_the_screen_is_then_fitted() {
+        // 3840x2160 at 200% on a 5120x1400 work area (physical pixels).
+        let area = RECT {
+            left: 0,
+            top: 0,
+            right: 5120,
+            bottom: 1400,
+        };
+        let (w, h) = scaled_for(192, 3840, 2160);
+        assert_eq!(fit_into(&area, w, h), (2488, 1400));
     }
 }
 

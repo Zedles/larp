@@ -18777,7 +18777,68 @@ pub fn set_borderless(on: bool) -> bool {
     }
 }
 
+/// The borderless window over its monitor again ([`recover_monitor`]).
+const WM_APP_RECOVER: u32 = 0x8000 + 0x4E;
+
+/// For a window whose DPI changed (`WM_DPICHANGED`): if it is borderless,
+/// it is put back over its whole monitor once the message is done (true),
+/// for Windows scales a window that covers its monitor along with the
+/// monitor's scale (5120x1439 at 200% came out 3840x1079 at 150%), though
+/// the monitor's physical size is the same. False if it is not borderless.
+pub fn keep_borderless(hwnd: *mut std::ffi::c_void) -> bool {
+    if !is_borderless(hwnd) {
+        return false;
+    }
+    // SAFETY: a plain post to a window of this process.
+    unsafe {
+        let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+            Some(HWND(hwnd)),
+            WM_APP_RECOVER,
+            windows::Win32::Foundation::WPARAM(0),
+            windows::Win32::Foundation::LPARAM(0),
+        );
+    }
+    true
+}
+
+/// Puts the borderless window back over the monitor it is on, as
+/// [`switch_borderless`] placed it (a pixel short if it was then).
+fn recover_monitor(hwnd: HWND) {
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
+    let Some(short) = WINDOWED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .filter(|w| w.hwnd == hwnd.0 as usize)
+        .map(|w| w.topmost)
+    else {
+        return;
+    };
+    let mut monitor = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+    // SAFETY: our window, on its own thread; plain calls on it.
+    unsafe {
+        if !GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut monitor).as_bool() {
+            return;
+        }
+        let m = monitor.rcMonitor;
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            m.left,
+            m.top,
+            m.right - m.left,
+            m.bottom - m.top - i32::from(short),
+            SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE,
+        );
+    }
+    tracing::debug!(short, "display: the DPI changed; the borderless window covers its monitor again");
+}
+
 pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lparam: isize) -> bool {
+    if message == WM_APP_RECOVER {
+        recover_monitor(HWND(hwnd));
+        return true;
+    }
     if message == WM_APP_BORDERLESS {
         if WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
             switch_borderless(HWND(hwnd));
@@ -18855,6 +18916,16 @@ fn should_swallow_sysmenu(message: u32, wparam: usize, lparam: isize) -> bool {
     message == WM_SYSKEYUP && (wparam == VK_MENU || wparam == VK_F10)
 }
 
+/// Whether `hwnd` is the window [`switch_borderless`] made cover its
+/// monitor (Alt+Enter, the menu or the start's borderless mode).
+fn is_borderless(hwnd: *mut std::ffi::c_void) -> bool {
+    WINDOWED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|w| w.hwnd == hwnd as usize)
+}
+
 /// Gives `switched` what the window is after the key's switch: borderless
 /// while [`WINDOWED`] keeps how it was before. A switch that could not be
 /// made leaves `WINDOWED` as it was, so the mode reported is the unchanged
@@ -18873,6 +18944,36 @@ struct Windowed {
     ex_style: isize,
     placement: WINDOWPLACEMENT,
     topmost: bool,
+    /// The window's DPI when `placement` was read (0: not known).
+    dpi: u32,
+}
+
+/// `hwnd`'s DPI (96 at 100%); 0 if not known.
+fn dpi_of(hwnd: HWND) -> u32 {
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn GetDpiForWindow(hwnd: *mut core::ffi::c_void) -> u32;
+    }
+    // SAFETY: a plain query; an invalid window gives 0.
+    unsafe { GetDpiForWindow(hwnd.0) }
+}
+
+/// The frame's rectangle `normal` (a [`WINDOWPLACEMENT`]'s, read at `was`
+/// DPI) for a window now at `now` DPI: its size scaled by `now / was` from
+/// its top-left corner, as Windows scales a framed window when its DPI
+/// changes, and no larger than `most` (the monitor's work area's size).
+/// Unchanged if the DPI did not change or either is not known.
+fn rescaled(normal: RECT, was: u32, now: u32, most: (i32, i32)) -> RECT {
+    if was == 0 || now == 0 || was == now {
+        return normal;
+    }
+    let side = |n: i32, most: i32| {
+        let n = (i64::from(n) * i64::from(now) + i64::from(was) / 2) / i64::from(was);
+        n.min(i64::from(most.max(1))) as i32
+    };
+    let width = side(normal.right - normal.left, most.0);
+    let height = side(normal.bottom - normal.top, most.1);
+    RECT { left: normal.left, top: normal.top, right: normal.left + width, bottom: normal.top + height }
 }
 
 // SAFETY: a window's handle as a number and plain values.
@@ -18916,7 +19017,18 @@ fn switch_borderless(hwnd: HWND) {
         if let Some(was) = was.filter(|w| w.hwnd == hwnd.0 as usize) {
             SetWindowLongPtrW(hwnd, GWL_STYLE, was.style);
             SetWindowLongPtrW(hwnd, GWL_EXSTYLE, was.ex_style);
-            let _ = SetWindowPlacement(hwnd, &was.placement);
+            // A display scale changed while borderless: the place was read
+            // in the old scale's pixels.
+            let mut placement = was.placement;
+            let now = dpi_of(hwnd);
+            let mut monitor = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+            if was.dpi != now && GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut monitor).as_bool() {
+                let work = monitor.rcWork;
+                placement.rcNormalPosition =
+                    rescaled(placement.rcNormalPosition, was.dpi, now, (work.right - work.left, work.bottom - work.top));
+                tracing::debug!(was = was.dpi, now, "Alt+Enter: the display's scale changed while borderless; the window's size follows it");
+            }
+            let _ = SetWindowPlacement(hwnd, &placement);
             // The frame put back is drawn; also drop HWND_TOPMOST if composed borderless set it.
             let (after, flags) = if was.topmost {
                 (Some(HWND_NOTOPMOST), SWP_NOMOVE | SWP_NOSIZE | SWP_NOOWNERZORDER | SWP_FRAMECHANGED)
@@ -18986,6 +19098,7 @@ fn switch_borderless(hwnd: HWND) {
             ex_style,
             placement,
             topmost: short,
+            dpi: dpi_of(hwnd),
         });
         tracing::debug!(
             left = m.left,
@@ -19015,7 +19128,7 @@ mod alt_enter_tests {
     }
 
     fn a_window_before() -> Windowed {
-        Windowed { hwnd: 1, style: 0, ex_style: 0, placement: WINDOWPLACEMENT::default(), topmost: false }
+        Windowed { hwnd: 1, style: 0, ex_style: 0, placement: WINDOWPLACEMENT::default(), topmost: false, dpi: 96 }
     }
 
     /// The callback gets the mode the window ended in: borderless after a
@@ -20107,5 +20220,34 @@ mod sysmenu_tests {
         // Non-menu system commands (Alt+F4) and other syskeys (Alt+Enter) pass through.
         assert!(!should_swallow_sysmenu(WM_SYSCOMMAND, SC_CLOSE, 0));
         assert!(!should_swallow_sysmenu(WM_SYSKEYUP, VK_RETURN, 0));
+    }
+}
+
+#[cfg(test)]
+mod rescaled_tests {
+    use super::rescaled;
+    use windows::Win32::Foundation::RECT;
+
+    const NORMAL: RECT = RECT { left: 40, top: 30, right: 40 + 2474, bottom: 30 + 1392 };
+    const WORK: (i32, i32) = (5120, 1392);
+
+    #[test]
+    fn a_place_read_at_the_scale_it_is_put_back_at_is_unchanged() {
+        assert_eq!(rescaled(NORMAL, 144, 144, WORK), NORMAL);
+        assert_eq!(rescaled(NORMAL, 0, 144, WORK), NORMAL);
+        assert_eq!(rescaled(NORMAL, 144, 0, WORK), NORMAL);
+    }
+
+    #[test]
+    fn a_place_read_at_200_percent_put_back_at_150_shrinks_from_its_corner() {
+        let r = rescaled(NORMAL, 192, 144, WORK);
+        assert_eq!((r.left, r.top), (40, 30));
+        assert_eq!((r.right - r.left, r.bottom - r.top), (1856, 1044));
+    }
+
+    #[test]
+    fn a_place_grown_past_the_work_area_is_held_to_it() {
+        let r = rescaled(NORMAL, 96, 144, WORK);
+        assert_eq!((r.right - r.left, r.bottom - r.top), (3711, 1392));
     }
 }
