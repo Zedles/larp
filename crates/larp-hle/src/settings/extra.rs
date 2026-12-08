@@ -492,19 +492,39 @@ pub(super) fn toggle_performance_preset(s: &mut State) {
 
 /// Starts larp again with the same command line and ends this run. The
 /// variables `larp run` set from the menu's file are left out, so the new
-/// run reads that file again. False if the new run could not be started.
+/// run reads that file again. False if the new run could not be started:
+/// this run goes on, and nothing of its end (the pipelines' save) is done.
 pub(super) fn restart() -> bool {
+    restart_with(crate::modules::lifecycle::spawn_after_us, || {
+        crate::modules::gameinput::shutdown();
+        larp_gpu::pipeline::save_pipeline_cache_within(std::time::Duration::from_secs(20));
+        std::process::exit(0);
+    })
+}
+
+/// [`restart`] with the new run's start (`spawn`) and this run's end
+/// (`end`, which does not return) given. `end` runs only once the new run
+/// has started, so a restart that fails leaves the pipelines' save to a
+/// later exit.
+fn restart_with(
+    spawn: impl FnOnce(std::process::Command) -> std::io::Result<std::process::Child>,
+    end: impl FnOnce(),
+) -> bool {
     let Ok(exe) = std::env::current_exe() else { return false };
     let mut cmd = std::process::Command::new(exe);
     cmd.args(std::env::args_os().skip(1));
     for var in SET_BY_MENU.lock().unwrap_or_else(|e| e.into_inner()).iter() {
         cmd.env_remove(var);
     }
-    match cmd.spawn() {
+    // The new run waits for this one to end (30 s at most) before it
+    // reads anything, so the compiled host pipelines are kept after it has
+    // started and before this run ends, with more time for the queued ones
+    // than an exit under a console's deadline has.
+    match spawn(cmd) {
         Ok(_) => {
             println!("settings       menu: restarting");
-            crate::modules::gameinput::shutdown();
-            std::process::exit(0);
+            end();
+            true
         }
         Err(e) => {
             println!("settings       menu: restart not started ({e})");
@@ -590,6 +610,14 @@ pub(super) fn set_heap(mb: u32) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_restart_whose_new_run_is_not_started_does_not_end_this_run() {
+        let mut ended = false;
+        let restarted = super::restart_with(|_| Err(std::io::Error::from_raw_os_error(8)), || ended = true);
+        assert!(!restarted);
+        assert!(!ended, "the pipelines' save is left to a later exit");
+    }
+
     use super::*;
 
     /// The heap's size reaches the log at the start (#2925), and nothing is
