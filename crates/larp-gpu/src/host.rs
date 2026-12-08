@@ -20017,6 +20017,12 @@ mod copy_enhanced_barrier_tests {
         }
     }
 
+}
+
+#[cfg(test)]
+mod sysmenu_tests {
+    use super::*;
+
     #[test]
     fn sysmenu_filter_blocks_bare_alt_f10_and_preserves_chords() {
         const SC_CLOSE: usize = 0xF060;
