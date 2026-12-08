@@ -2125,7 +2125,7 @@ mod tests {
     fn views() -> Views {
         Views {
             list: Vec::new(),
-            index: ViewIndex::default(),
+            index: ViewIndex::new(),
             by_resource: std::collections::BTreeMap::new(),
             free: Vec::new(),
             ownerless: std::collections::VecDeque::new(),

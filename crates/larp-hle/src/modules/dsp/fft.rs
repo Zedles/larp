@@ -293,6 +293,7 @@ pub(super) unsafe fn accumulate_complex_mul_avx2_fma(
 /// In-place 1024-point radix-2 DIT FFT on bit-reversed SoA buffers (unnormalized).
 /// When `SKIP_STAGE0` is true, the caller already folded stage 0 during zero-padded
 /// input packing.
+#[allow(dead_code)]
 pub(super) fn fft1024<const INVERSE: bool, const SKIP_STAGE0: bool>(
     buf: &mut Spectrum,
     plan: &FftPlan,
