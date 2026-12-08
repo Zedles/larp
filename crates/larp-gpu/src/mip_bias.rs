@@ -247,7 +247,7 @@ mod tests {
         w[3] = 2; // linear mips
         w[10] = 1000.0f32.to_bits();
         words(&mut w);
-        crate::sampler::console(&w)
+        crate::sampler::console(&w, true)
     }
 
     #[test]
