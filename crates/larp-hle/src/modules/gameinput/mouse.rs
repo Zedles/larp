@@ -2944,16 +2944,88 @@ fn normalize_unit_circle(x: f32, y: f32) -> (f32, f32) {
     if len > 1.0 { (x / len, y / len) } else { (x, y) }
 }
 
+/// What the radio key does at one poll ([`RadioWheel::step`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct RadioKey {
+    /// D-pad Left is down: the radio wheel is asked for, or kept open.
+    left: bool,
+    /// This press of the radio key is its own binding (`Q` -> `RB`), beside D-pad Left.
+    passes: bool,
+}
+
+/// How long the radio wheel is kept open after the radio key is let go, for the next
+/// press of the keys its prompts name (`Tab`, `Q`).
+const RADIO_KEEP_US: u64 = 800_000;
+
+/// The radio key at the wheel, from one poll to the next. The game's radio wheel is open
+/// while D-pad Left is held and steps its stations with `LB` / `RB`, which Classic PC has
+/// on `Tab` and on the radio key itself (`Q`): the key that holds the wheel open cannot
+/// also be pressed for `RB`. So the press that opens the wheel holds D-pad Left; once it
+/// is let go with the wheel showing, D-pad Left is kept for [`RADIO_KEEP_US`], in which a
+/// new press of the radio key is `RB` (the next station) beside it, and `LB` or the mouse
+/// wheel start the time again. A press that finds a wheel already open (the weapon wheel)
+/// keeps nothing.
+#[derive(Clone, Copy, Debug, Default)]
+struct RadioWheel {
+    down: bool,
+    /// The press now held came into the kept wheel: it is `RB`.
+    next: bool,
+    /// The press now held opened the wheel, or came into the kept one.
+    owns: bool,
+    /// D-pad Left is kept until then (0: it is not kept).
+    keep_until: u64,
+}
+
+impl RadioWheel {
+    fn step(
+        &mut self,
+        now: u64,
+        driving: bool,
+        held: bool,
+        lb_held: bool,
+        wheel_open: bool,
+        scrolled: bool,
+    ) -> RadioKey {
+        if !driving {
+            *self = Self::default();
+            return RadioKey::default();
+        }
+        // The kept wheel went away by itself (turned off, a menu), or its time is over.
+        if self.keep_until != 0 && !held && (!wheel_open || now >= self.keep_until) {
+            self.keep_until = 0;
+        }
+        if held && !self.down {
+            self.next = self.keep_until != 0;
+            self.owns = self.next || !wheel_open;
+        }
+        if !held && self.down {
+            self.keep_until = if self.owns && wheel_open { now + RADIO_KEEP_US } else { 0 };
+            self.next = false;
+        }
+        self.down = held;
+        if self.keep_until != 0 && (lb_held || scrolled) {
+            self.keep_until = self.keep_until.max(now + RADIO_KEEP_US);
+        }
+        RadioKey { left: held || self.keep_until != 0, passes: held && self.next }
+    }
+}
+
+static RADIO_WHEEL: Mutex<RadioWheel> =
+    Mutex::new(RadioWheel { down: false, next: false, owns: false, keep_until: 0 });
+
 fn eval_buttons(
     cfg: &Bindings,
     keys: &[KeyState],
     mb: u32,
     driving: bool,
     cinematic: bool,
+    radio: RadioKey,
     direct_active: bool,
 ) -> u32 {
     // Horn / radio / headlights keys act only at the wheel; their on-foot action stays on foot.
     let in_vehicle = driving;
+    // The radio key is the radio's, but for a press into the kept radio wheel (`RadioWheel`).
+    let radio_claims = |vk: u8| !radio.passes && cfg.radio_vks.contains(&vk);
     // At the wheel Shift / Ctrl lean, and the configurable handbrake key (default
     // Space) acts as Xbox A handbrake instead of its on-foot binding — yielding
     // back to its on-foot binding (Xbox X) in Cinematic Camera so holding Space
@@ -2969,7 +3041,7 @@ fn eval_buttons(
                 // Horn / radio keys do that, not their on-foot action, at the wheel.
                 && !(in_vehicle
                     && (cfg.horn_vks.contains(&vk)
-                        || cfg.radio_vks.contains(&vk)
+                        || radio_claims(vk)
                         || cfg.headlights_vks.contains(&vk)))
                 && bound_vk_held(keys, mb, vk)
         })
@@ -2979,7 +3051,7 @@ fn eval_buttons(
             buttons |= LEFT_STICK;
         }
         // D-pad Left is radio on foot and the indicator / vehicle menu at the wheel.
-        if any_bound_vk_held(keys, mb, &cfg.radio_vks) {
+        if radio.left {
             buttons |= LEFT;
         }
         if any_bound_vk_held(keys, mb, &cfg.headlights_vks) {
@@ -3006,7 +3078,7 @@ fn eval_buttons(
             || cfg.right_drag_vks.contains(&vk)
             || (in_vehicle
                 && (cfg.horn_vks.contains(&vk)
-                    || cfg.radio_vks.contains(&vk)
+                    || radio_claims(vk)
                     || cfg.headlights_vks.contains(&vk)))
     };
     if mb & MB_MIDDLE != 0 && !mouse_claimed(0x04) {
@@ -3140,7 +3212,7 @@ fn eval_flight_buttons(cfg: &Bindings, keys: &[KeyState], mb: u32, direct_active
         }
     }
     free.walk_vks.clear();
-    eval_buttons(&free, keys, mb_free, false, false, direct_active)
+    eval_buttons(&free, keys, mb_free, false, false, RadioKey::default(), direct_active)
 }
 
 /// The pilot's-seat keys on the pad the game's aircraft read (RT / LT throttle
@@ -3284,14 +3356,29 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     }
 
     let cinematic = driving && crate::vehicle::is_cinematic_camera_active();
+    let wheel = WHEEL_ACCUM.swap(0, Ordering::Relaxed);
+    let radio = RADIO_WHEEL.lock().unwrap_or_else(|e| e.into_inner()).step(
+        super::now(),
+        driving,
+        any_bound_vk_held(keys, mb, &cfg.radio_vks),
+        cfg.buttons.iter().any(|&(vk, bit)| bit == LEFT_SHOULDER && bound_vk_held(keys, mb, vk)),
+        wheel_open,
+        wheel != 0,
+    );
     let mut buttons = if flying {
         eval_flight_buttons(&cfg, keys, mb, direct_active)
     } else {
-        eval_buttons(&cfg, keys, mb, driving, cinematic, direct_active)
+        eval_buttons(&cfg, keys, mb, driving, cinematic, radio, direct_active)
     };
 
-    let wheel = WHEEL_ACCUM.swap(0, Ordering::Relaxed);
-    if wheel > 0 {
+    if radio.left && wheel_open {
+        // In the radio wheel D-pad Left is held already: the mouse wheel steps the stations.
+        if wheel > 0 {
+            buttons |= LEFT_SHOULDER;
+        } else if wheel < 0 {
+            buttons |= RIGHT_SHOULDER;
+        }
+    } else if wheel > 0 {
         buttons |= LEFT;
     } else if wheel < 0 {
         buttons |= RIGHT;
@@ -3428,6 +3515,89 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `eval_buttons` with the radio key read from this poll alone: D-pad Left while held.
+    fn eval_buttons(
+        cfg: &Bindings,
+        keys: &[KeyState],
+        mb: u32,
+        driving: bool,
+        cinematic: bool,
+        direct_active: bool,
+    ) -> u32 {
+        let left = driving && any_bound_vk_held(keys, mb, &cfg.radio_vks);
+        let radio = RadioKey { left, passes: false };
+        super::eval_buttons(cfg, keys, mb, driving, cinematic, radio, direct_active)
+    }
+
+    #[test]
+    fn the_radio_wheel_is_kept_open_for_the_keys_its_prompts_name() {
+        let (left, next, off) = (
+            RadioKey { left: true, passes: false },
+            RadioKey { left: true, passes: true },
+            RadioKey { left: false, passes: false },
+        );
+        let mut w = RadioWheel::default();
+        let ms = |n: u64| 1_000_000 + n * 1_000;
+        // The key down: D-pad Left; the wheel shows a little later; Tab beside it changes nothing.
+        assert_eq!(w.step(ms(0), true, true, false, false, false), left);
+        assert_eq!(w.step(ms(100), true, true, false, true, false), left);
+        assert_eq!(w.step(ms(200), true, true, true, true, false), left);
+        // Let go with the wheel showing: D-pad Left is kept.
+        assert_eq!(w.step(ms(300), true, false, false, true, false), left);
+        assert_eq!(w.step(ms(900), true, false, false, true, false), left);
+        // The key again inside the time: RB beside D-pad Left; the time starts again at its
+        // release.
+        assert_eq!(w.step(ms(1_000), true, true, false, true, false), next);
+        assert_eq!(w.step(ms(1_100), true, false, false, true, false), left);
+        assert_eq!(w.step(ms(1_800), true, false, false, true, false), left);
+        // Tab and the mouse wheel start it again too.
+        assert_eq!(w.step(ms(1_850), true, false, true, true, false), left);
+        assert_eq!(w.step(ms(2_600), true, false, false, true, true), left);
+        assert_eq!(w.step(ms(3_350), true, false, false, true, false), left);
+        // Nothing for the whole time: the wheel is let go, and the next press opens it anew.
+        assert_eq!(w.step(ms(3_401), true, false, false, true, false), off);
+        assert_eq!(w.step(ms(4_000), true, true, false, false, false), left);
+    }
+
+    #[test]
+    fn the_radio_key_keeps_nothing_without_a_wheel_of_its_own() {
+        let off = RadioKey { left: false, passes: false };
+        let held = RadioKey { left: true, passes: false };
+        let mut w = RadioWheel::default();
+        // A tap that showed no wheel (the indicator): nothing is kept.
+        assert!(w.step(1_000, true, true, false, false, false).left);
+        assert_eq!(w.step(50_000, true, false, false, false, false), off);
+        // The kept wheel closed by the game (turned off): D-pad Left goes at once.
+        assert!(w.step(100_000, true, true, false, false, false).left);
+        assert!(w.step(200_000, true, false, false, true, false).left);
+        assert_eq!(w.step(250_000, true, false, false, false, false), off);
+        // A wheel already open at the press (the weapon wheel under LB): held as before, not kept.
+        assert_eq!(w.step(2_000_000, true, true, true, true, false), held);
+        assert_eq!(w.step(2_100_000, true, false, true, true, false), off);
+        // Out of the driver's seat everything is forgotten.
+        assert!(w.step(3_000_000, true, true, false, false, false).left);
+        assert!(w.step(3_100_000, true, false, false, true, false).left);
+        assert_eq!(w.step(3_200_000, false, false, false, true, false), off);
+        assert_eq!(w.step(3_300_000, true, false, false, true, false), off);
+    }
+
+    #[test]
+    fn a_press_into_the_kept_radio_wheel_is_rb_beside_d_pad_left() {
+        let mut b = default_bindings();
+        b.radio_vks = vec![b'Q'];
+        let q = [ks(b'Q')];
+        let tab = [ks(0x09)];
+        let pressed = |keys: &[KeyState], radio: RadioKey| {
+            super::eval_buttons(&b, keys, 0, true, false, radio, false)
+        };
+        let opening = RadioKey { left: true, passes: false };
+        let next = RadioKey { left: true, passes: true };
+        assert_eq!(pressed(&q, opening), LEFT, "the opening press is the radio alone");
+        assert_eq!(pressed(&q, next), LEFT | RIGHT_SHOULDER);
+        assert_eq!(pressed(&tab, opening), LEFT | LEFT_SHOULDER, "Tab in the kept wheel");
+        assert_eq!(pressed(&[], opening), LEFT, "kept with no key down");
+    }
 
     static MOUSE_TEST_LOCK: Mutex<()> = Mutex::new(());
 
