@@ -7326,7 +7326,7 @@ impl Host {
                 retire_release(retired_bytes, (pieces, retired_up, retired_shadows));
             }
         }
-        self.readback_up_send(number, owned, coalesce);
+        self.readback_up_send(number, owned, coalesce, true);
     }
 
     fn small_send(&self, number: u64, coalesce: Option<&mut PreludeSends>) {
@@ -7360,10 +7360,16 @@ impl Host {
                 retire(send.copy);
             }
         }
-        self.readback_up_send(number, owned, coalesce);
+        self.readback_up_send(number, owned, coalesce, false);
     }
 
-    fn readback_up_send(&self, number: u64, owned: Vec<crate::shadow::OwnedSend>, coalesce: Option<&mut PreludeSends>) {
+    fn readback_up_send(
+        &self,
+        number: u64,
+        owned: Vec<crate::shadow::OwnedSend>,
+        coalesce: Option<&mut PreludeSends>,
+        batched_retire: bool,
+    ) {
         if owned.is_empty() {
             return;
         }
@@ -7434,8 +7440,12 @@ impl Host {
             // Until this submission has finished (it is counted started);
             // an arena's piece is kept by its arena until then.
             if send.own_buffer() {
-                retired_bytes = retired_bytes.saturating_add(send.len as usize);
-                retired_up.push(send.upload);
+                if batched_retire {
+                    retired_bytes = retired_bytes.saturating_add(send.len as usize);
+                    retired_up.push(send.upload);
+                } else {
+                    retire(send.upload);
+                }
             }
             held.push(send.copy);
         }
@@ -8075,19 +8085,31 @@ impl Host {
                     // the submit boundary synced those writes; in a coalesced
                     // batch, emit an explicit global enhanced barrier so
                     // subsequent lists in the same batch observe the copies.
-                    if let Ok(list7) = list.cast::<ID3D12GraphicsCommandList7>() {
-                        let global = D3D12_GLOBAL_BARRIER {
-                            SyncBefore: D3D12_BARRIER_SYNC_COPY,
-                            SyncAfter: D3D12_BARRIER_SYNC_ALL,
-                            AccessBefore: D3D12_BARRIER_ACCESS_COPY_DEST,
-                            AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
-                        };
-                        let group = D3D12_BARRIER_GROUP {
-                            Type: D3D12_BARRIER_TYPE_GLOBAL,
-                            NumBarriers: 1,
-                            Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: &global },
-                        };
-                        list7.Barrier(&[group]);
+                    match list.cast::<ID3D12GraphicsCommandList7>() {
+                        Ok(list7) => {
+                            let global = D3D12_GLOBAL_BARRIER {
+                                SyncBefore: D3D12_BARRIER_SYNC_COPY,
+                                SyncAfter: D3D12_BARRIER_SYNC_ALL,
+                                AccessBefore: D3D12_BARRIER_ACCESS_COPY_DEST,
+                                AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
+                            };
+                            let group = D3D12_BARRIER_GROUP {
+                                Type: D3D12_BARRIER_TYPE_GLOBAL,
+                                NumBarriers: 1,
+                                Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: &global },
+                            };
+                            list7.Barrier(&[group]);
+                        }
+                        Err(e) => {
+                            debug_assert!(false, "coalesced object_send list is not ID3D12GraphicsCommandList7: {e}");
+                            static WARNED: std::sync::Once = std::sync::Once::new();
+                            WARNED.call_once(|| {
+                                tracing::warn!(
+                                    error = %e,
+                                    "coalesced object_send could not cast to ID3D12GraphicsCommandList7; post-copy global barrier skipped"
+                                );
+                            });
+                        }
                     }
                 }
                 crate::cardzones::layer_close(&list);
