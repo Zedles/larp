@@ -82,7 +82,7 @@ pub fn controls_mode() -> ControlsMode {
 fn clear_live_mouse_handoff() {
     MAP_RELEASED.store(false, Ordering::Relaxed);
     MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
-    MOUSE_BUTTONS.store(0, Ordering::Relaxed);
+    clear_mouse_buttons();
     RIGHT_STICK_MOUSE_ACTIVE.store(false, Ordering::Relaxed);
     crate::mapmouse::on_focus_lost();
     discard_motion();
@@ -679,7 +679,6 @@ fn button_up(bit: u32) {
     button_up_on(&BUTTON_STATE, bit);
 }
 
-#[cfg(windows)]
 fn clear_mouse_buttons() {
     for slot in &BUTTON_STATE {
         slot.fetch_and(!BUTTON_HELD_BIT, Ordering::AcqRel);

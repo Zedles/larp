@@ -8395,8 +8395,9 @@ mod tests {
 
     #[test]
     fn with_host_signature_returns_none_without_host_device() {
-        assert!(!has_host_signature(0, 16));
-        assert!(with_host_signature(0, 16, |_| ()).is_none());
+        let has_host = crate::host::host().is_some();
+        assert_eq!(has_host_signature(0, 16), has_host);
+        assert_eq!(with_host_signature(0, 16, |_| ()).is_some(), has_host);
     }
 
     #[test]
