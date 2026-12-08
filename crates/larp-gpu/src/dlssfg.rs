@@ -2268,7 +2268,10 @@ pub(crate) fn present(
         && proxy.needs_generator(size, inputs.render, format, wanted.flags)
     {
         // Drain any in-flight `PREPARE_V2` command list before replacing the generator context.
-        p.wait();
+        if !p.wait() {
+            tracing::error!("FSR frame generation (proxy): timed out waiting for prior work before replacing context");
+            return aside(p, failed);
+        }
         match proxy.ensure_generator(size, inputs.render, format, wanted.flags, swap_chain) {
             Ok(Some((provider, memory))) => {
                 FEATURES[generator.index()].fetch_add(1, Relaxed);
