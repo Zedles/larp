@@ -141,11 +141,14 @@ const EMPTY_SLOT: u32 = u32::MAX;
 /// [`Module::elide_masked_selects`]. Ties total work within any basic block
 /// linearly to `blk.body.len()` so pathological interleaved predicate chains
 /// (`c0..c(N-1), c0..c(N-1)`) cannot cause `O(N^2)` work.
+#[cfg(test)]
 const ELIDE_SELECT_WALK_BUDGET_PER_INST: usize = 32;
 /// Minimum per-block walk budget so small blocks with a handful of selects are
 /// never throttled.
+#[cfg(test)]
 const ELIDE_SELECT_MIN_BLOCK_BUDGET: usize = 64;
 
+#[cfg(test)]
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 struct ElideSelectStats {
     changed: bool,
@@ -615,7 +618,6 @@ impl Module {
                 let mut changed = self.merge(passes, effects);
                 let mut reached = None;
                 if passes & FOLD != 0 {
-                    changed |= self.elide_masked_selects();
                     changed |= self.split_i64_pair_eq();
                     changed |= self.simplify_guarded_uses();
                     changed |= self.retype_float_phis();
@@ -669,6 +671,7 @@ impl Module {
     /// wave/quad intrinsics, memory/texture/handle/barrier/atomic/discard ops,
     /// `Phi`, `Extract`, integer division/remainder, float-to-int casts, and
     /// non-constant or out-of-range shifts.
+    #[cfg(test)]
     fn is_pure_lane_scalar_op(&self, id: u32) -> bool {
         let inst = &self.insts[id as usize];
         let is_fp = matches!(self.types[inst.ty.0 as usize], TypeDef::Float | TypeDef::Double);
@@ -728,10 +731,12 @@ impl Module {
     /// inside `s`'s own block never adds any value to any block's `live-in` set,
     /// while killing dead `f` live ranges and collapsing chained predicated
     /// arithmetic directly).
+    #[cfg(test)]
     fn elide_masked_selects(&mut self) -> bool {
         self.elide_masked_selects_inner().changed
     }
 
+    #[cfg(test)]
     fn elide_masked_selects_inner(&mut self) -> ElideSelectStats {
         let mut stats = ElideSelectStats::default();
         if self.blocks.is_empty() || self.insts.is_empty() {
@@ -5395,7 +5400,12 @@ mod tests {
                     &[u, k0, iu, out, fu, fu, fu, m1, k4],
                 );
                 s.m.terminate(b_join, Term::Ret);
-                s.m.optimise(passes);
+                if passes & FOLD != 0 {
+                    s.m.elide_masked_selects();
+                }
+                if passes & DEAD != 0 {
+                    s.m.drop_dead();
+                }
                 return s
                     .m
                     .blocks
@@ -5508,7 +5518,12 @@ mod tests {
                 &[u, k0, iu, out, fu, fu, fu, m1, k4],
             );
             s.m.terminate(b, Term::Ret);
-            s.m.optimise(passes);
+            if passes & FOLD != 0 {
+                s.m.elide_masked_selects();
+            }
+            if passes & DEAD != 0 {
+                s.m.drop_dead();
+            }
             s.m
                 .blocks
                 .iter()
