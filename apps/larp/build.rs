@@ -29,7 +29,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::SystemTime;
 
 #[path = "build_support/shader_sources.rs"]
@@ -107,17 +107,17 @@ fn dxc() -> PathBuf {
     "dxc".into()
 }
 
-/// One file compiled; written beside the output and renamed, so a reader
-/// never sees half a file, and on failure the old output stays.
+/// One file compiled into a staged `.dxil.part` beside the output; published by
+/// `replacements()` only after all variants of the shader succeed, so a reader
+/// never sees half a file or mismatched DXIL/interface on failure.
 fn compile(
     dxc: &Path,
     from: &Path,
-    to: &Path,
+    part: &Path,
     profile: &str,
     heap_size: Option<u32>,
     opt_flag: &str,
 ) -> Result<(), String> {
-    let part = to.with_extension("dxil.part");
     let mut command = Command::new(dxc);
     command.args(["-nologo", "-T", profile, "-E", "main", "-HV", "2021", opt_flag, "-Qstrip_reflect", "-Qstrip_debug"]);
     if let Some(size) = heap_size {
@@ -128,13 +128,14 @@ fn compile(
     let run = command
         .arg(from)
         .arg("-Fo")
-        .arg(&part)
+        .arg(part)
         .output()
         .map_err(|e| format!("dxc ({}) did not start: {e}; name the compiler in DXC", dxc.display()))?;
     if !run.status.success() {
+        let _ = std::fs::remove_file(part);
         return Err(format!("{}:\n{}", from.display(), String::from_utf8_lossy(&run.stderr)));
     }
-    std::fs::rename(&part, to).map_err(|e| format!("{}: {e}", to.display()))
+    Ok(())
 }
 
 /// How many dxc runs go at once. Large sources need no serial pass: dxc peaks
@@ -168,8 +169,14 @@ fn replacements() {
     std::fs::create_dir_all(&out).unwrap_or_else(|e| panic!("{}: {e}", out.display()));
     let mut include = None;
     newest_include(&shaders, &mut include);
+    struct Replacement {
+        variants: Vec<(PathBuf, PathBuf)>,
+        interface: sampler_interface::Staged,
+        failed: AtomicBool,
+    }
     let mut failed: Vec<String> = Vec::new();
-    let mut jobs: Vec<(&Path, PathBuf, &'static str, Option<u32>, &'static str)> = Vec::new();
+    let mut pending: Vec<Replacement> = Vec::new();
+    let mut jobs: Vec<(usize, &Path, PathBuf, &'static str, Option<u32>, &'static str)> = Vec::new();
     for path in &files {
         let (Some(name), Some(kind)) =
             (path.file_stem().and_then(|s| s.to_str()), path.extension().and_then(|e| e.to_str()))
@@ -194,10 +201,13 @@ fn replacements() {
             continue;
         }
         let source = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-        if let Err(e) = sampler_interface::update(path, &source, &out.join(format!("{name}.interface"))) {
-            failed.push(format!("{}: {e}", path.display()));
-            continue;
-        }
+        let interface = match sampler_interface::stage(path, &source, &out.join(format!("{name}.interface"))) {
+            Ok(staged) => staged,
+            Err(e) => {
+                failed.push(format!("{}: {e}", path.display()));
+                continue;
+            }
+        };
         let uses_layout = source.lines().any(|line| line.trim() == "#include \"view_heap_layout.hlsli\"");
         let needs_nvidia_od = name == "191ecaed66eea3b1.compute";
         let variants: Vec<(PathBuf, Option<u32>, &str)> = [
@@ -210,20 +220,29 @@ fn replacements() {
             (out.join("nvidia-od").join("heap-2097152"), Some(2_097_152), "-Od")
         }))
         .collect();
+        let replacement_index = pending.len();
+        let mut staged_variants = Vec::new();
         for (dir, heap_size, opt_flag) in variants {
             std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
             let to = dir.join(format!("{name}.dxil"));
             if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
                 continue;
             }
-            jobs.push((path.as_path(), to, profile, heap_size, opt_flag));
+            let part = to.with_extension("dxil.part");
+            staged_variants.push((part.clone(), to));
+            jobs.push((replacement_index, path.as_path(), part, profile, heap_size, opt_flag));
         }
+        pending.push(Replacement {
+            variants: staged_variants,
+            interface,
+            failed: AtomicBool::new(false),
+        });
     }
     if !jobs.is_empty() {
         let compiler = dxc();
         // Every job runs in the pool (see `parallel_jobs`), largest first, so
         // the longest compiles never start last and run alone.
-        jobs.sort_by_cached_key(|(from, ..)| std::cmp::Reverse(std::fs::metadata(from).map_or(0, |m| m.len())));
+        jobs.sort_by_cached_key(|&(_, from, ..)| std::cmp::Reverse(std::fs::metadata(from).map_or(0, |m| m.len())));
         let workers = parallel_jobs().min(jobs.len());
         let next = AtomicUsize::new(0);
         let compile_failed = Mutex::new(Vec::new());
@@ -232,10 +251,12 @@ fn replacements() {
                 scope.spawn(|| {
                     loop {
                         let index = next.fetch_add(1, Ordering::Relaxed);
-                        let Some(&(from, ref to, profile, heap_size, opt_flag)) = jobs.get(index) else {
+                        let Some(&(replacement_index, from, ref part, profile, heap_size, opt_flag)) = jobs.get(index)
+                        else {
                             break;
                         };
-                        if let Err(e) = compile(&compiler, from, to, profile, heap_size, opt_flag) {
+                        if let Err(e) = compile(&compiler, from, part, profile, heap_size, opt_flag) {
+                            pending[replacement_index].failed.store(true, Ordering::Relaxed);
                             compile_failed.lock().unwrap().push((index, e));
                         }
                     }
@@ -245,6 +266,14 @@ fn replacements() {
         let mut compile_failed = compile_failed.into_inner().unwrap();
         compile_failed.sort_by_key(|(index, _)| *index);
         failed.extend(compile_failed.into_iter().map(|(_, e)| e));
+    }
+    for replacement in pending {
+        let compiled_ok = !replacement.failed.into_inner();
+        if let Err(e) =
+            sampler_interface::finalize_replacement(&replacement.variants, replacement.interface, compiled_ok)
+        {
+            failed.push(e);
+        }
     }
     assert!(failed.is_empty(), "replacement shaders:\n{}", failed.join("\n"));
 }

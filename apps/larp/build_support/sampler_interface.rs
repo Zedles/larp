@@ -3,7 +3,7 @@
 
 use std::fmt::Write as _;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 const OPT_IN: &str = "// larp: generate sampler interface";
 const HEADER: &str = "# Generated from the replacement's HLSL sampler declarations.\n";
@@ -64,13 +64,41 @@ fn from_source(source: &str) -> Result<Option<String>, String> {
     Ok(Some(output))
 }
 
-pub fn update(source_path: &Path, source: &str, out_path: &Path) -> Result<(), String> {
+/// Staged update for a generated `.interface` file, held back until all DXC
+/// variants of its replacement shader succeed.
+#[derive(Debug)]
+pub enum Staged {
+    Unchanged,
+    Write { part: PathBuf, out: PathBuf },
+    Remove { out: PathBuf },
+}
+
+impl Staged {
+    fn publish(self) -> Result<(), String> {
+        match self {
+            Self::Unchanged => Ok(()),
+            Self::Write { part, out } => std::fs::rename(&part, &out).map_err(|e| {
+                let _ = std::fs::remove_file(&part);
+                format!("{}: {e}", out.display())
+            }),
+            Self::Remove { out } => std::fs::remove_file(&out).map_err(|e| format!("{}: {e}", out.display())),
+        }
+    }
+
+    fn discard(self) {
+        if let Self::Write { part, .. } = self {
+            let _ = std::fs::remove_file(&part);
+        }
+    }
+}
+
+pub fn stage(source_path: &Path, source: &str, out_path: &Path) -> Result<Staged, String> {
     let interface = from_source(source)?;
     if source_path.with_extension("interface").is_file() {
         if interface.is_some() {
             return Err("both a handwritten and a generated .interface were requested".into());
         }
-        return Ok(());
+        return Ok(Staged::Unchanged);
     }
     let old = match std::fs::read_to_string(out_path) {
         Ok(text) => Some(text),
@@ -79,17 +107,43 @@ pub fn update(source_path: &Path, source: &str, out_path: &Path) -> Result<(), S
     };
     if let Some(interface) = interface {
         if old.as_ref() == Some(&interface) {
-            return Ok(());
+            return Ok(Staged::Unchanged);
         }
         let part = out_path.with_extension("interface.part");
-        std::fs::write(&part, interface)
-            .and_then(|()| std::fs::rename(&part, out_path))
-            .map_err(|e| e.to_string())
+        std::fs::write(&part, interface).map_err(|e| format!("{}: {e}", part.display()))?;
+        Ok(Staged::Write { part, out: out_path.to_path_buf() })
     } else if old.is_some_and(|text| text.starts_with(HEADER)) {
-        std::fs::remove_file(out_path).map_err(|e| e.to_string())
+        Ok(Staged::Remove { out: out_path.to_path_buf() })
     } else {
-        Ok(())
+        Ok(Staged::Unchanged)
     }
+}
+
+/// Publish all staged DXIL variants and the staged interface only when every
+/// variant compile for the replacement succeeded; otherwise discard staged
+/// `.part` files and leave all previously published outputs untouched.
+pub fn finalize_replacement(
+    variants: &[(PathBuf, PathBuf)],
+    interface: Staged,
+    compiled_ok: bool,
+) -> Result<(), String> {
+    if !compiled_ok {
+        for (part, _) in variants {
+            let _ = std::fs::remove_file(part);
+        }
+        interface.discard();
+        return Ok(());
+    }
+    for (index, (part, to)) in variants.iter().enumerate() {
+        if let Err(e) = std::fs::rename(part, to) {
+            for (remaining, _) in &variants[index..] {
+                let _ = std::fs::remove_file(remaining);
+            }
+            interface.discard();
+            return Err(format!("{}: {e}", to.display()));
+        }
+    }
+    interface.publish()
 }
 
 #[cfg(test)]
