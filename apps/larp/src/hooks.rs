@@ -2540,6 +2540,17 @@ pub fn first_person(blake3_hex: &str, base: usize) {
         Ok(()) => tracing::debug!("hook: the camera selector at title+{:#x} (first-person view, F7 or the menu)", f.rva),
         Err(e) => tracing::warn!("hook: the camera selector at title+{:#x} not placed: {e}; the first-person option does nothing", f.rva),
     }
+    // SAFETY: mapped image before title threads start.
+    unsafe {
+        larp_hle::firstperson::install_fov(
+            base,
+            p.finalize.rva,
+            p.finalize.entry,
+            p.vfov_at,
+            p.fov_mult_at,
+            p.zoom_x_at,
+        )
+    };
 }
 
 /// From SAS CNF LARP LAUNCHER 1.4.2 (SASKOMANDO, GPL-3.0, 3c3ed03):
