@@ -5,7 +5,7 @@
 //! The query of a site without a candidate body, under the instruction's lane guard:
 //!
 //! ```text
-//! ray valid (no NaN among t min, t max, origin, direction; t min <= t max):
+//! ray valid (no NaN among t min, t max, origin, direction; max(t min, 0) <= t max):
 //!     q = AllocateRayQuery(flags); TraceRayInline(q, structure, flags, mask, ray)
 //!     while Proceed(q) {}      (triangles only, all opaque: no candidate to look at)
 //!     hit = CommittedStatus(q) == triangle
@@ -123,7 +123,7 @@ impl<'a> Lower<'a> {
         let no_t = self.s.m.f32(0);
         let gate = self.begin_guarded(guard);
         let c = self.cur;
-        let valid = self.ray_valid(tmin, tmax, origin, direction);
+        let (valid, tmin) = self.ray_valid(tmin, tmax, origin, direction);
         let (trace, walk, done, join) =
             (self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block());
         self.s.m.terminate(c, Term::CondBr(valid, trace, join));
@@ -196,15 +196,10 @@ impl<'a> Lower<'a> {
         })
     }
 
-    /// Whether the ray is valid: every input ordered, t min <= t max (in `self.cur`).
-    fn ray_valid(&mut self, tmin: V, tmax: V, origin: [V; 3], direction: [V; 3]) -> V {
-        let c = self.cur;
-        let mut valid = self.s.m.cmp(c, pred::OLE, tmin, tmax);
-        for &v in origin.iter().chain(&direction) {
-            let ordered = self.s.m.cmp(c, pred::ORD, v, v);
-            valid = self.s.m.bin(c, Bin::And, valid, ordered);
-        }
-        valid
+    /// Whether the ray is valid (every input ordered, `max(tmin, 0.0) <= tmax`), along with
+    /// `tmin` clamped to `>= 0.0` so `0.0 <= TMin <= TMax` holds unconditionally (in `self.cur`).
+    fn ray_valid(&mut self, tmin: V, tmax: V, origin: [V; 3], direction: [V; 3]) -> (V, V) {
+        emit_ray_valid(&mut self.s, self.cur, tmin, tmax, origin, direction)
     }
 
     /// The root parameter slot and table dword of the structure view the scalar load at
@@ -230,12 +225,13 @@ impl<'a> Lower<'a> {
     /// lanes of the guard whose ray is valid; diagnostics builds count them.
     fn ray_trace(&mut self, inst: &Inst, b: usize, i: usize, s: Synthetic, site: &sites::Site) -> Result<(), Why> {
         let guard = self.guard(b, i)?;
-        let Ray { handle, tmax, origin, direction, tmin, ray } = self.site_ray(inst, s, site)?;
+        let Ray { handle, tmax, origin, direction, tmin, mut ray } = self.site_ray(inst, s, site)?;
         let (i32t, void) = (self.s.t.i32, self.s.t.void);
         let c = self.cur;
         let flags = self.s.m.i32(site.flags | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES);
         let rq = self.s.op(c, "allocateRayQuery", Attr::NoUnwind, i32t, 178, &[flags]);
-        let valid = self.ray_valid(tmin, tmax, origin, direction);
+        let (valid, tmin) = self.ray_valid(tmin, tmax, origin, direction);
+        ray[6] = self.as_int(tmin);
         let traced = match guard {
             Some(g) => self.s.m.bin(c, Bin::And, g, valid),
             None => valid,
@@ -533,5 +529,380 @@ impl<'a> Lower<'a> {
         }
         self.s.m.terminate(store, Term::Br(join));
         self.cur = join;
+    }
+}
+
+/// Emits DXIL ray-validity checks (`tmin`, `origin`, `direction` ordered and
+/// `max(tmin, 0.0) <= tmax`) in block `c`, returning `(valid, clamped_tmin)`.
+fn emit_ray_valid(
+    s: &mut crate::emit::shader::Shader,
+    c: usize,
+    tmin: V,
+    tmax: V,
+    origin: [V; 3],
+    direction: [V; 3],
+) -> (V, V) {
+    let tmin_ord = s.m.cmp(c, pred::ORD, tmin, tmin);
+    let zero_f = s.m.f32(0);
+    let clamped_tmin = s.op(c, "binary.f32", Attr::ReadNone, s.t.f32, 35, &[tmin, zero_f]);
+    let in_order = s.m.cmp(c, pred::OLE, clamped_tmin, tmax);
+    let mut valid = s.m.bin(c, Bin::And, tmin_ord, in_order);
+    for &v in origin.iter().chain(&direction) {
+        let ordered = s.m.cmp(c, pred::ORD, v, v);
+        valid = s.m.bin(c, Bin::And, valid, ordered);
+    }
+    (valid, clamped_tmin)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::emit::shader::{Shader, recording};
+    use crate::emit::{HostShader, UserData, validator};
+    use crate::native::HwStage;
+
+    fn build_ray_valid_shader() -> (HostShader, Vec<String>) {
+        let (dxil, ops) = recording(|| {
+            let mut s = Shader::new(false);
+            s.threads = Some([1, 1, 1]);
+            s.user_data = 8;
+            let b = s.entry;
+            let (zero, one) = (s.m.i32(0), s.m.i32(1));
+            let (i32t, f32t) = (s.t.i32, s.t.f32);
+            let h_ud = s.user_data_handle();
+            let h_uav = s.root_uav_handle(0);
+            let row0 = s.op(
+                b,
+                "cbufferLoadLegacy.i32",
+                Attr::ReadOnly,
+                s.t.cbuf_ret,
+                59,
+                &[h_ud, zero],
+            );
+            let row1 = s.op(
+                b,
+                "cbufferLoadLegacy.i32",
+                Attr::ReadOnly,
+                s.t.cbuf_ret,
+                59,
+                &[h_ud, one],
+            );
+            let mut f = Vec::with_capacity(8);
+            for c in 0..4 {
+                let v = s.m.extract(b, row0, c);
+                f.push(s.m.cast(b, Cast::Bitcast, v, f32t));
+            }
+            for c in 0..4 {
+                let v = s.m.extract(b, row1, c);
+                f.push(s.m.cast(b, Cast::Bitcast, v, f32t));
+            }
+            let (valid, clamped_tmin) =
+                emit_ray_valid(&mut s, b, f[0], f[1], [f[2], f[3], f[4]], [f[5], f[6], f[7]]);
+            let valid_i32 = s.m.select(b, valid, one, zero);
+            let clamped_i32 = s.m.cast(b, Cast::Bitcast, clamped_tmin, i32t);
+            let (undef, four, mask) = (s.m.undef(i32t), s.m.i32(4), s.m.i8(0xF));
+            s.op(
+                b,
+                "rawBufferStore.i32",
+                Attr::NoUnwind,
+                s.t.void,
+                140,
+                &[h_uav, zero, undef, valid_i32, clamped_i32, zero, zero, mask, four],
+            );
+            s.m.terminate(b, Term::Ret);
+            s.finish()
+        });
+        let user_data = (0..8)
+            .map(|i| UserData { index: i, slot: 0, root: RootType::Constants, dword: i })
+            .collect();
+        let host = HostShader {
+            stage: HwStage::Cs,
+            dxil,
+            user_data,
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            root_cbvs: Vec::new(),
+            root_srvs: Vec::new(),
+            root_uavs: vec![0],
+            root_indexed_views: Vec::new(),
+            half_views: Vec::new(),
+            half_accesses: 0,
+            lds_meetings: [0; 2],
+            constant_reads: Vec::new(),
+            slot_views: Vec::new(),
+        };
+        (host, ops)
+    }
+
+    #[test]
+    fn ray_valid_emits_fmax_clamp_and_validates() {
+        let (mut shader, ops) = build_ray_valid_shader();
+        assert!(ops.iter().any(|op| op == "binary.f32"));
+        match validator::Validator::load(None) {
+            Ok(mut val) => val
+                .validate(&mut shader.dxil)
+                .expect("dxil.dll should accept ray_valid shader"),
+            Err(why) => assert!(
+                std::env::var_os("LARP_DXIL").is_none(),
+                "LARP_DXIL set but Validator::load failed: {why}"
+            ),
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn ray_valid_clamps_negative_tmin_and_rejects_nan_or_negative_tmax_on_gpu() {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        use windows::Win32::Graphics::Dxgi::*;
+        use windows::core::Interface;
+
+        use crate::emit::host::{GPU_TEST_LOCK, Host};
+
+        fn open_device(warp: bool) -> Result<Host, String> {
+            let err = |e: windows::core::Error| e.message().to_string();
+            // SAFETY: standard DXGI/D3D12 device initialization with valid out pointers.
+            unsafe {
+                let factory: IDXGIFactory4 =
+                    CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).map_err(err)?;
+                let mut device: Option<ID3D12Device> = None;
+                if warp {
+                    let adapter: IDXGIAdapter = factory.EnumWarpAdapter().map_err(err)?;
+                    D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).map_err(err)?;
+                } else {
+                    D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).map_err(err)?;
+                    if let Some(made) = &device
+                        && let Ok(adapter) =
+                            factory.EnumAdapterByLuid::<IDXGIAdapter1>(made.GetAdapterLuid())
+                        && let Ok(desc) = adapter.GetDesc1()
+                        && (desc.Flags & 2 != 0
+                            || (desc.VendorId == 0x1414 && desc.DeviceId == 0x8c))
+                    {
+                        return Err("the default device is the software adapter".to_owned());
+                    }
+                }
+                let device = device.ok_or("no device")?;
+                let mut sm =
+                    D3D12_FEATURE_DATA_SHADER_MODEL { HighestShaderModel: D3D_SHADER_MODEL_6_6 };
+                device
+                    .CheckFeatureSupport(
+                        D3D12_FEATURE_SHADER_MODEL,
+                        (&raw mut sm).cast(),
+                        size_of_val(&sm) as u32,
+                    )
+                    .map_err(err)?;
+                if sm.HighestShaderModel.0 < D3D_SHADER_MODEL_6_6.0 {
+                    return Err(format!("SM {:#x} only", sm.HighestShaderModel.0));
+                }
+                Ok(Host { device })
+            }
+        }
+
+        fn make_buffer(
+            device: &ID3D12Device,
+            bytes: u64,
+            heap: D3D12_HEAP_TYPE,
+            state: D3D12_RESOURCE_STATES,
+        ) -> ID3D12Resource {
+            let props = D3D12_HEAP_PROPERTIES { Type: heap, ..Default::default() };
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: bytes,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                Flags: if heap == D3D12_HEAP_TYPE_DEFAULT {
+                    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
+                } else {
+                    D3D12_RESOURCE_FLAG_NONE
+                },
+                ..Default::default()
+            };
+            let mut r: Option<ID3D12Resource> = None;
+            // SAFETY: valid D3D12 resource description and output pointer.
+            unsafe {
+                device.CreateCommittedResource(
+                    &props,
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc,
+                    state,
+                    None,
+                    &mut r,
+                )
+            }
+            .expect("CreateCommittedResource");
+            r.expect("buffer")
+        }
+
+        fn transition(
+            r: &ID3D12Resource,
+            from: D3D12_RESOURCE_STATES,
+            to: D3D12_RESOURCE_STATES,
+        ) -> D3D12_RESOURCE_BARRIER {
+            D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                    Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                        // SAFETY: borrowed pointer outlived by the command list execution.
+                        pResource: unsafe { std::mem::transmute_copy(r) },
+                        Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                        StateBefore: from,
+                        StateAfter: to,
+                    }),
+                },
+            }
+        }
+
+        let (shader, _) = build_ray_valid_shader();
+        let ray_case = |tmin: f32, tmax: f32, origin: [f32; 3], dir: [f32; 3]| -> [u32; 8] {
+            [
+                tmin.to_bits(),
+                tmax.to_bits(),
+                origin[0].to_bits(),
+                origin[1].to_bits(),
+                origin[2].to_bits(),
+                dir[0].to_bits(),
+                dir[1].to_bits(),
+                dir[2].to_bits(),
+            ]
+        };
+        let cases: &[(&str, [u32; 8], u32, Option<u32>)] = &[
+            (
+                "negative_tmin_valid_clamps_to_zero",
+                ray_case(-1.0, 10.0, [0.0; 3], [0.0, 0.0, 1.0]),
+                1,
+                Some(0),
+            ),
+            (
+                "negative_tmin_negative_tmax_invalid",
+                ray_case(-1.0, -0.5, [0.0; 3], [0.0, 0.0, 1.0]),
+                0,
+                Some(0),
+            ),
+            (
+                "nan_tmin_rejected_despite_fmax",
+                ray_case(f32::NAN, 10.0, [0.0; 3], [0.0, 0.0, 1.0]),
+                0,
+                None,
+            ),
+            (
+                "neg_zero_tmin_clamps_non_negative",
+                ray_case(f32::from_bits(0x8000_0000), 0.0, [0.0; 3], [0.0, 0.0, 1.0]),
+                1,
+                Some(0),
+            ),
+            (
+                "positive_tmin_preserved",
+                ray_case(0.5, 1.0, [0.0; 3], [0.0, 0.0, 1.0]),
+                1,
+                Some(0.5f32.to_bits()),
+            ),
+            (
+                "positive_inf_tmax_remains_valid",
+                ray_case(0.5, f32::INFINITY, [0.0; 3], [0.0, 0.0, 1.0]),
+                1,
+                Some(0.5f32.to_bits()),
+            ),
+            (
+                "nan_origin_rejected",
+                ray_case(0.5, 1.0, [f32::NAN, 0.0, 0.0], [0.0, 0.0, 1.0]),
+                0,
+                None,
+            ),
+            (
+                "nan_direction_rejected",
+                ray_case(0.5, 1.0, [0.0; 3], [0.0, f32::NAN, 1.0]),
+                0,
+                None,
+            ),
+        ];
+
+        let _lock = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut ran = 0;
+        for (label, warp) in [("hardware", false), ("warp", true)] {
+            let host = match open_device(warp) {
+                Ok(h) => h,
+                Err(e) => {
+                    eprintln!("no SM 6.6 {label} device ({e}); skipped");
+                    continue;
+                }
+            };
+            let (root, pso) = host.compute_pipeline(&shader).expect("compute_pipeline");
+            let device = &host.device;
+            let got: Vec<[u32; 2]> = unsafe {
+                let queue: ID3D12CommandQueue = device
+                    .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                        Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                        ..Default::default()
+                    })
+                    .expect("queue");
+                let alloc: ID3D12CommandAllocator = device
+                    .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
+                    .expect("alloc");
+                let list: ID3D12GraphicsCommandList = device
+                    .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None)
+                    .expect("list");
+                let target = make_buffer(
+                    device,
+                    64,
+                    D3D12_HEAP_TYPE_DEFAULT,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                );
+                let back = make_buffer(
+                    device,
+                    8 * cases.len() as u64,
+                    D3D12_HEAP_TYPE_READBACK,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                );
+                list.SetComputeRootSignature(&root);
+                list.SetPipelineState(&pso);
+                list.SetComputeRootUnorderedAccessView(1, target.GetGPUVirtualAddress());
+                for (idx, (_, ud, _, _)) in cases.iter().enumerate() {
+                    list.SetComputeRoot32BitConstants(0, 8, ud.as_ptr().cast(), 0);
+                    list.Dispatch(1, 1, 1);
+                    list.ResourceBarrier(&[transition(
+                        &target,
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    )]);
+                    list.CopyBufferRegion(&back, 8 * idx as u64, &target, 0, 8);
+                    list.ResourceBarrier(&[transition(
+                        &target,
+                        D3D12_RESOURCE_STATE_COPY_SOURCE,
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    )]);
+                }
+                list.Close().expect("close");
+                queue.ExecuteCommandLists(&[Some(list.cast().expect("cast"))]);
+                let fence: ID3D12Fence =
+                    device.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("fence");
+                queue.Signal(&fence, 1).expect("signal");
+                let start = std::time::Instant::now();
+                while fence.GetCompletedValue() < 1 {
+                    if let Err(e) = device.GetDeviceRemovedReason() {
+                        panic!("{label}: device removed: {e}");
+                    }
+                    assert!(start.elapsed().as_secs() <= 30, "{label}: timeout");
+                    std::thread::yield_now();
+                }
+                let mut p = std::ptr::null_mut();
+                back.Map(0, None, Some(&mut p)).expect("map");
+                let slice = std::slice::from_raw_parts(p.cast::<[u32; 2]>(), cases.len()).to_vec();
+                back.Unmap(0, None);
+                slice
+            };
+            for ((name, _, want_valid, want_tmin), [got_valid, got_tmin]) in cases.iter().zip(got) {
+                assert_eq!(got_valid, *want_valid, "{label}/{name}: valid mismatch");
+                if let Some(want_tmin) = want_tmin {
+                    assert_eq!(got_tmin, *want_tmin, "{label}/{name}: clamped tmin bits mismatch");
+                }
+            }
+            ran += 1;
+        }
+        assert!(ran > 0, "no SM 6.6 device");
     }
 }
