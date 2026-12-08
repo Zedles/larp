@@ -338,6 +338,16 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
             }
         }
     }
+    if o.key == "controls" {
+        let mode = crate::modules::gameinput::mouse::ControlsMode::parse(value)
+            .unwrap_or(crate::modules::gameinput::mouse::ControlsMode::Auto);
+        crate::modules::gameinput::mouse::set_controls_mode_live(mode);
+        println!(
+            "settings       menu: controls -> {} (live; button icons update on restart)",
+            name(o.values[to].1)
+        );
+        return;
+    }
     if o.key.starts_with("panel_") {
         // At once: the panels read it at their next painting.
         larp_gpu::overlay::panels::set(o.key, value);
