@@ -61,6 +61,8 @@ pub(crate) struct Lowered {
     pub dxil: Vec<u8>,
     #[cfg(all(test, windows))]
     pub(super) typed_buffer_accesses: Vec<(String, [i64; 2], Option<i64>)>,
+    #[cfg(test)]
+    pub(super) block_calls: Vec<Vec<String>>,
     /// Bit n: immediate sampler n is used for comparisons.
     pub cmp_samplers: u64,
     pub root_cbvs: Vec<u8>,
@@ -638,6 +640,9 @@ struct Lower<'a> {
     own_bits: super::own_bits::OwnBits,
     /// The console lane (0..63) of this thread, made in the entry block.
     clane: Option<V>,
+    /// 4-bit per-quad helper-lane mask captured once in `self.s.entry` before
+    /// any divergent control flow for [`Self::quad_read_guarded`].
+    quad_helper_mask: Option<V>,
     /// The first exchange dword of this thread's console wave ([`Self::exchange_pair`]).
     pair: Option<V>,
     /// A console wave64 program in host waves of 32: the LDS dword counting the console threads
@@ -3203,6 +3208,7 @@ impl<'a> Lower<'a> {
             own_bits,
             exchange,
             clane: None,
+            quad_helper_mask: None,
             pair: None,
             halves,
             wave_base: None,
@@ -4046,6 +4052,8 @@ impl<'a> Lower<'a> {
         let typed_buffer_accesses = self.s.m.typed_buffer_accesses()
             .map(|(name, props, mask)| (name.to_owned(), props, mask))
             .collect();
+        #[cfg(test)]
+        let block_calls = self.s.m.block_calls();
         let dxil = {
             let _zone = larp_tracy::zone!("shader: write DXIL");
             self.s.finish()
@@ -4053,6 +4061,8 @@ impl<'a> Lower<'a> {
         Ok(Lowered {
             #[cfg(all(test, windows))]
             typed_buffer_accesses,
+            #[cfg(test)]
+            block_calls,
             wave_size,
             cmp_samplers,
             root_cbvs,
@@ -6700,9 +6710,13 @@ impl<'a> Lower<'a> {
         self.s.flags |= flags::WAVE_OPS;
         let c = self.cur;
         let i32t = self.s.t.i32;
+        if pick == [0, 1, 2, 3] {
+            return x;
+        }
         if pick.iter().all(|&q| q == pick[0]) {
             let k = self.s.m.i32(pick[0]);
-            return self.s.op(c, "quadReadLaneAt.i32", Attr::NoUnwind, i32t, 122, &[x, k]);
+            let r = self.s.op(c, "quadReadLaneAt.i32", Attr::NoUnwind, i32t, 122, &[x, k]);
+            return self.quad_read_guarded(x, r, pick);
         }
         // the exchange each position reads through: 0 its own lane, 1 across x, 2 across y,
         // 3 the diagonal
@@ -6717,7 +6731,7 @@ impl<'a> Lower<'a> {
         }
         let read = |d: u32| across[d as usize].expect("made above");
         if by.iter().all(|&d| d == by[0]) {
-            return read(by[0]);
+            return self.quad_read_guarded(x, read(by[0]), pick);
         }
         let pos = self.quad_position();
         let mut r = read(by[0]);
@@ -6728,7 +6742,89 @@ impl<'a> Lower<'a> {
                 r = self.s.m.select(c, is, read(by[p as usize]), r);
             }
         }
-        r
+        self.quad_read_guarded(x, r, pick)
+    }
+
+    /// 4-bit mask (bits 0..3 = quad positions 0..3) of helper lanes in this
+    /// lane's 2x2 quad, captured once in `self.s.entry` before any divergent
+    /// control flow so `QuadReadLaneAt` never reads an inactive lane.
+    fn quad_helper_mask(&mut self) -> V {
+        if let Some(m) = self.quad_helper_mask {
+            return m;
+        }
+        self.s.flags |= flags::WAVE_OPS;
+        let e = self.s.entry;
+        let i32t = self.s.t.i32;
+        let (zero, one) = (self.s.m.i32(0), self.s.m.i32(1));
+        let helper = self.s.op(e, "isHelperLane.i1", Attr::ReadOnly, self.s.t.i1, 221, &[]);
+        let helper_i32 = self.s.m.select(e, helper, one, zero);
+        let mut mask = zero;
+        for q in 0..4u32 {
+            let kq = self.s.m.i32(q);
+            let hq = self.s.op(e, "quadReadLaneAt.i32", Attr::NoUnwind, i32t, 122, &[helper_i32, kq]);
+            let bit = if q == 0 {
+                hq
+            } else {
+                self.s.m.bin(e, Bin::Shl, hq, kq)
+            };
+            mask = if q == 0 {
+                bit
+            } else {
+                self.s.m.bin(e, Bin::Or, mask, bit)
+            };
+        }
+        self.quad_helper_mask = Some(mask);
+        mask
+    }
+
+    /// Guards a pixel-shader quad read inside a divergent branch: if the
+    /// source lane in the 2x2 quad is inactive (neither in `waveActiveBallot`
+    /// nor a helper lane captured at shader entry), falls back to this lane's
+    /// own value `x` instead of reading undefined/garbage neighbor bits.
+    /// No-op outside pixel shaders or in blocks that all lanes execute.
+    fn quad_read_guarded(&mut self, x: V, r: V, pick: [u32; 4]) -> V {
+        if !self.s.pixel || self.whole_blocks().is_some_and(|all| all[self.cur_ir]) {
+            return r;
+        }
+        let helper_mask = self.quad_helper_mask();
+        let c = self.cur;
+        let i32t = self.s.t.i32;
+        let host_lane = self.s.op(c, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
+        let (three, one, not3) = (self.s.m.i32(3), self.s.m.i32(1), self.s.m.i32(!3));
+        let pattern = pick
+            .iter()
+            .enumerate()
+            .fold(0u32, |p, (i, &l)| p | ((l & 3) << (2 * i)));
+        let pattern = self.s.m.i32(pattern);
+        let pos = self.s.m.bin(c, Bin::And, host_lane, three);
+        let sh = self.s.m.bin(c, Bin::Shl, pos, one);
+        let src_in_quad = self.s.m.bin(c, Bin::LShr, pattern, sh);
+        let src_in_quad = self.s.m.bin(c, Bin::And, src_in_quad, three);
+        let base = self.s.m.bin(c, Bin::And, host_lane, not3);
+        let src = self.s.m.bin(c, Bin::Or, base, src_in_quad);
+        let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
+        let yes = self.s.m.bool(true);
+        let ballot = self.s.op(c, "waveActiveBallot", Attr::NoUnwind, four, 116, &[yes]);
+        let (lo, hi) = (self.s.m.extract(c, ballot, 0), self.s.m.extract(c, ballot, 1));
+        // Extract bit `src` from the 64-bit waveActiveBallot `(lo, hi)` (works for both wave32 and wave64).
+        let k32 = self.s.m.i32(32);
+        let k31 = self.s.m.i32(31);
+        let zero = self.s.m.i32(0);
+        let in_hi = self.s.m.cmp(c, pred::IUGE, src, k32);
+        let word = self.s.m.select(c, in_hi, hi, lo);
+        let bit_idx = self.s.m.bin(c, Bin::And, src, k31);
+        let shifted = self.s.m.bin(c, Bin::LShr, word, bit_idx);
+        let bit = self.s.m.bin(c, Bin::And, shifted, one);
+        let ok = self.s.m.cmp(c, pred::NE, bit, zero);
+        // `waveActiveBallot` excludes helper lanes, whereas whole-quad mode
+        // keeps helper lanes live for derivatives: test the per-quad helper
+        // bit captured once in `self.s.entry` before any divergence so we
+        // never execute `QuadReadLaneAt` on an inactive lane.
+        let hshift = self.s.m.bin(c, Bin::LShr, helper_mask, src_in_quad);
+        let hbit = self.s.m.bin(c, Bin::And, hshift, one);
+        let src_helper = self.s.m.cmp(c, pred::NE, hbit, zero);
+        let ok = self.s.m.select(c, ok, yes, src_helper);
+        self.s.m.select(c, ok, r, x)
     }
 
     /// `x`, the value of the VGPR value `v`, in lanes 0, 1 and 2 of this lane's quad (lanes
@@ -16458,5 +16554,501 @@ mod walked_tests {
             1,
             "all three bad phis should be batched into a single retry round"
         );
+    }
+}
+
+#[cfg(test)]
+mod quad_read_guarded_tests {
+    use crate::emit::container::SigElement;
+    use crate::native::{HwStage, NativeProgram, StageIo};
+    use crate::{io, ir, resource, structure};
+
+    const S_ENDPGM: u32 = 0xBF81_0000;
+
+    const fn s_mov_b32(sdst: u8, src0: u8) -> u32 {
+        0xBE80_0000 | (sdst as u32) << 16 | 0x03 << 8 | src0 as u32
+    }
+    const fn s_and_saveexec_b32(sdst: u8, src0: u8) -> u32 {
+        0xBE80_0000 | (sdst as u32) << 16 | 0x3C << 8 | src0 as u32
+    }
+    const fn s_cbranch_execz(rel_dwords: i16) -> u32 {
+        0xBF80_0000 | 0x08 << 16 | (rel_dwords as u16) as u32
+    }
+    const fn vop1(op: u16, vdst: u8, src0: u16) -> u32 {
+        0x7E00_0000 | (vdst as u32) << 17 | (op as u32) << 9 | (src0 as u32 & 0x1FF)
+    }
+    const fn vop2(op: u8, vdst: u8, vsrc1: u8, src0: u16) -> u32 {
+        (op as u32) << 25 | (vdst as u32) << 17 | (vsrc1 as u32) << 9 | (src0 as u32 & 0x1FF)
+    }
+    const fn vopc(op: u16, vsrc1: u8, src0: u16) -> u32 {
+        0x7C00_0000 | (op as u32) << 17 | (vsrc1 as u32) << 9 | (src0 as u32 & 0x1FF)
+    }
+    const fn v_mov_b32_dpp(vdst: u8, vsrc0: u8, quad_perm: u16) -> [u32; 2] {
+        [
+            vop1(0x001, vdst, 0xFA),
+            (0xFu32 << 28) | (0xFu32 << 24) | ((quad_perm as u32 & 0x1FF) << 8) | vsrc0 as u32,
+        ]
+    }
+    fn exp(target: u8, en: u8, done: bool, vm: bool, v: [u8; 4]) -> [u32; 2] {
+        [
+            (0x3Eu32 << 26)
+                | (u32::from(vm) << 12)
+                | (u32::from(done) << 11)
+                | (u32::from(target) << 4)
+                | (en as u32 & 0xF),
+            u32::from(v[0])
+                | (u32::from(v[1]) << 8)
+                | (u32::from(v[2]) << 16)
+                | (u32::from(v[3]) << 24),
+        ]
+    }
+
+    fn lower_ps(words: &[u32]) -> super::Lowered {
+        let native = NativeProgram {
+            stage: HwStage::Ps,
+            wave64: false,
+            vgprs: 8,
+            layout: Vec::new(),
+            used: Vec::new(),
+            io: StageIo::Ps {
+                inputs: Vec::new(),
+                input_addr: (1 << 8) | (1 << 9), // SV_Position.x in v0, SV_Position.y in v1
+                db_shader_control: 0,
+                patches: Vec::new(),
+            },
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st))
+            .expect("resource::track");
+        let stage_io = io::raise(&p, &native).expect("io::raise");
+        super::lower(&super::Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &stage_io,
+            res: &res,
+            inputs: vec![SigElement {
+                name: "SV_Position".into(),
+                index: 0,
+                kind: 3, // Position
+                comp: 9, // Float32
+                row: Some(0),
+                col: 0,
+                cols: 4,
+                usage: 0,
+                interp: 4, // linear noperspective
+                half: false,
+            }],
+            outputs: vec![SigElement {
+                name: "SV_Target".into(),
+                index: 0,
+                kind: 16, // Target
+                comp: 9,
+                row: Some(0),
+                col: 0,
+                cols: 4,
+                usage: 0,
+                interp: 0,
+                half: false,
+            }],
+            prims: Vec::new(),
+            mesh_stride: 0,
+        })
+        .expect("lower ps")
+    }
+
+    fn divergent_quad_ps_words() -> Vec<u32> {
+        let mut w = Vec::new();
+        // v2 = (u32)SV_Position.x, v3 = (u32)SV_Position.y
+        w.push(vop1(0x007, 2, 256 + 0));
+        w.push(vop1(0x007, 3, 256 + 1));
+        // v4 = (py << 1) | px = quad_id in 0..=3
+        w.push(vop2(0x25, 4, 3, 256 + 3)); // v4 = 2 * py
+        w.push(vop2(0x1c, 4, 2, 256 + 4)); // v4 = px | (2 * py)
+        // v5 = 10 + quad_id (10, 11, 12, 13); v6 = 99 (default for lanes skipping branch)
+        w.push(vop2(0x25, 5, 4, 128 + 10));
+        w.push(vop1(0x001, 6, 255));
+        w.push(99);
+        // Enter divergent branch when quad_id != 1 (lanes 0, 2, and helper lane 3 enter;
+        // covered non-helper lane 1 diverges out).
+        w.push(vopc(0x0c5, 4, 128 + 1)); // v_cmp_ne_u32 vcc_lo, 1, v4
+        w.push(s_and_saveexec_b32(0, 106)); // s_and_saveexec_b32 s0, vcc_lo
+        w.push(s_cbranch_execz(3)); // skip 3-dword divergent body
+        // Inside divergent branch:
+        //   v5 = v5 + 64 -> lane0=74, (lane1 skipped!), lane2=76, helper lane3=77
+        //   v6 = dpp_swap_x(v5) via quad_perm:[1, 0, 3, 2] = 0xB1
+        w.push(vop2(0x25, 5, 5, 128 + 64));
+        w.extend_from_slice(&v_mov_b32_dpp(6, 5, 0xB1));
+        // Merge:
+        w.push(s_mov_b32(126, 0)); // s_mov_b32 exec_lo, s0
+        w.push(vop1(0x006, 6, 256 + 6)); // v_cvt_f32_u32 v6, v6
+        w.extend_from_slice(&exp(0, 0xF, true, true, [6, 6, 6, 6]));
+        w.push(S_ENDPGM);
+        w
+    }
+
+    #[test]
+    fn quad_read_guarded_captures_helper_mask_at_entry_not_in_divergent_block() {
+        let div = lower_ps(&divergent_quad_ps_words());
+        assert!(div.block_calls.len() >= 2, "expected divergent CFG blocks");
+        let entry = &div.block_calls[0];
+        let entry_helpers = entry.iter().filter(|n| n.as_str() == "dx.op.isHelperLane.i1").count();
+        let entry_quad_reads = entry
+            .iter()
+            .filter(|n| n.as_str() == "dx.op.quadReadLaneAt.i32")
+            .count();
+        assert_eq!(entry_helpers, 1, "entry must capture isHelperLane once: {entry:?}");
+        assert_eq!(
+            entry_quad_reads, 4,
+            "entry must capture all 4 quad lanes' helper status uniformly: {entry:?}"
+        );
+        // No non-entry (divergent) block may call isHelperLane or QuadReadLaneAt to probe helpers.
+        for (bi, calls) in div.block_calls.iter().enumerate().skip(1) {
+            assert!(
+                !calls.iter().any(|n| n == "dx.op.isHelperLane.i1"),
+                "block {bi} must not probe isHelperLane in divergent flow: {calls:?}"
+            );
+            assert!(
+                !calls.iter().any(|n| n == "dx.op.quadReadLaneAt.i32"),
+                "block {bi} must not call QuadReadLaneAt on inactive lane: {calls:?}"
+            );
+        }
+        assert!(
+            div.block_calls
+                .iter()
+                .skip(1)
+                .any(|calls| calls.iter().any(|n| n == "dx.op.waveActiveBallot")),
+            "divergent block must check waveActiveBallot: {:?}",
+            div.block_calls
+        );
+
+        // Uniform pixel shader (no divergent branch) must emit neither isHelperLane nor waveActiveBallot.
+        let mut uniform_words = Vec::new();
+        uniform_words.extend_from_slice(&v_mov_b32_dpp(6, 0, 0xB1));
+        uniform_words.extend_from_slice(&exp(0, 0xF, true, true, [6, 6, 6, 6]));
+        uniform_words.push(S_ENDPGM);
+        let uni = lower_ps(&uniform_words);
+        for calls in &uni.block_calls {
+            assert!(!calls.iter().any(|n| n == "dx.op.isHelperLane.i1"));
+            assert!(!calls.iter().any(|n| n == "dx.op.waveActiveBallot"));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn quad_read_guarded_gpu_handles_divergent_non_helper_and_true_helper() {
+        use crate::emit::host::{GPU_TEST_LOCK, Host};
+        use crate::emit::{HostShader, StaticSampler};
+        use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::*;
+
+        let _guard = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(host) = Host::new() else {
+            eprintln!("skipped: no SM 6.6 host GPU here");
+            return;
+        };
+
+        // Minimal passthrough VS: reads POSITION0 in v4..v7 -> exp pos0.
+        let mut vs_words = Vec::new();
+        vs_words.extend_from_slice(&exp(12, 0xF, true, false, [4, 5, 6, 7]));
+        vs_words.push(S_ENDPGM);
+        let vs_native = NativeProgram {
+            stage: HwStage::Vs,
+            wave64: false,
+            vgprs: 8,
+            layout: Vec::new(),
+            used: Vec::new(),
+            io: StageIo::Vs {
+                inputs: vec![crate::native::VsInput {
+                    usage: crate::native::Usage::Generic,
+                    row: 0,
+                    mask: 0xF,
+                    vgpr: 4,
+                }],
+                outputs: Vec::new(),
+            },
+            code: vs_words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let vs_p = ir::build(&vs_native.code, false, 8).expect("vs ir::build");
+        let vs_st = structure::structure(&vs_p).expect("vs structure");
+        let vs_res = resource::track(&vs_p, &vs_native.layout, HwStage::Vs, Some(&vs_st))
+            .expect("vs resource");
+        let vs_io = io::raise(&vs_p, &vs_native).expect("vs io");
+        let vs_low = super::lower(&super::Parts {
+            native: &vs_native,
+            p: &vs_p,
+            st: &vs_st,
+            io: &vs_io,
+            res: &vs_res,
+            inputs: vec![SigElement {
+                name: "POSITION".into(),
+                index: 0,
+                kind: 0,
+                comp: 9,
+                row: Some(0),
+                col: 0,
+                cols: 4,
+                usage: 0,
+                interp: 0,
+                half: false,
+            }],
+            outputs: vec![SigElement {
+                name: "SV_Position".into(),
+                index: 0,
+                kind: 3,
+                comp: 9,
+                row: Some(0),
+                col: 0,
+                cols: 4,
+                usage: 0,
+                interp: 4,
+                half: false,
+            }],
+            prims: Vec::new(),
+            mesh_stride: 0,
+        })
+        .expect("lower vs");
+
+        let ps_low = lower_ps(&divergent_quad_ps_words());
+        let make_host_shader = |stage: HwStage, low: super::Lowered| HostShader {
+            stage,
+            dxil: low.dxil,
+            user_data: low.user_data,
+            static_samplers: low
+                .samplers
+                .iter()
+                .map(|&w| StaticSampler::from_words(w))
+                .collect(),
+            samplers: low.samplers,
+            root_cbvs: low.root_cbvs,
+            root_srvs: low.root_srvs,
+            root_uavs: low.root_uavs,
+            root_indexed_views: Vec::new(),
+            half_views: low.half_views,
+            half_accesses: low.half_accesses,
+            lds_meetings: low.lds_meetings,
+            constant_reads: low.constant_reads,
+            slot_views: low.slot_views,
+        };
+        let vs_shader = make_host_shader(HwStage::Vs, vs_low);
+        let ps_shader = make_host_shader(HwStage::Ps, ps_low);
+        let (root, pso) = host
+            .pipeline(&vs_shader, &ps_shader)
+            .expect("create graphics PSO for guarded quad PS");
+
+        // Triangle covering pixels (0,0), (1,0), (0,1) of the 2x2 RT while leaving (1,1)
+        // strictly outside as a hardware helper lane.
+        let verts: [[f32; 4]; 3] = [
+            [-1.0, 1.0, 0.0, 1.0],
+            [1.5, 1.0, 0.0, 1.0],
+            [-1.0, -1.5, 0.0, 1.0],
+        ];
+        // SAFETY: self-contained D3D12 draw and readback on the test device.
+        let pixels = unsafe {
+            let dev = &host.device;
+            let q: ID3D12CommandQueue = dev
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                    Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    ..Default::default()
+                })
+                .unwrap();
+            let alloc: ID3D12CommandAllocator = dev
+                .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
+                .unwrap();
+            let list: ID3D12GraphicsCommandList = dev
+                .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, Some(&pso))
+                .unwrap();
+            let fence: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+
+            let rtv_heap: ID3D12DescriptorHeap = dev
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+                    NumDescriptors: 1,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+                    NodeMask: 0,
+                })
+                .unwrap();
+            let rt_desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: 2,
+                Height: 2,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: DXGI_FORMAT_R32G32B32A32_FLOAT,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                ..Default::default()
+            };
+            let mut rt: Option<ID3D12Resource> = None;
+            dev.CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                D3D12_HEAP_FLAG_NONE,
+                &rt_desc,
+                D3D12_RESOURCE_STATE_RENDER_TARGET,
+                None,
+                &mut rt,
+            )
+            .unwrap();
+            let rt = rt.unwrap();
+            let rtv = rtv_heap.GetCPUDescriptorHandleForHeapStart();
+            dev.CreateRenderTargetView(&rt, None, rtv);
+
+            let mut vb: Option<ID3D12Resource> = None;
+            dev.CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() },
+                D3D12_HEAP_FLAG_NONE,
+                &D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                    Width: 256,
+                    Height: 1,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                    ..Default::default()
+                },
+                D3D12_RESOURCE_STATE_GENERIC_READ,
+                None,
+                &mut vb,
+            )
+            .unwrap();
+            let vb = vb.unwrap();
+            let mut vptr = std::ptr::null_mut();
+            vb.Map(0, None, Some(&mut vptr)).unwrap();
+            std::ptr::copy_nonoverlapping(
+                verts.as_ptr().cast::<u8>(),
+                vptr.cast::<u8>(),
+                std::mem::size_of_val(&verts),
+            );
+            vb.Unmap(0, None);
+
+            let mut rb: Option<ID3D12Resource> = None;
+            dev.CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() },
+                D3D12_HEAP_FLAG_NONE,
+                &D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                    Width: 512,
+                    Height: 1,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                    ..Default::default()
+                },
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                None,
+                &mut rb,
+            )
+            .unwrap();
+            let rb = rb.unwrap();
+
+            list.ClearRenderTargetView(rtv, &[-1.0, -1.0, -1.0, -1.0], None);
+            list.OMSetRenderTargets(1, Some(&rtv), false, None);
+            list.RSSetViewports(&[D3D12_VIEWPORT {
+                TopLeftX: 0.0,
+                TopLeftY: 0.0,
+                Width: 2.0,
+                Height: 2.0,
+                MinDepth: 0.0,
+                MaxDepth: 1.0,
+            }]);
+            list.RSSetScissorRects(&[windows::Win32::Foundation::RECT {
+                left: 0,
+                top: 0,
+                right: 2,
+                bottom: 2,
+            }]);
+            list.SetGraphicsRootSignature(&root);
+            list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            list.IASetVertexBuffers(
+                0,
+                Some(&[D3D12_VERTEX_BUFFER_VIEW {
+                    BufferLocation: vb.GetGPUVirtualAddress(),
+                    SizeInBytes: std::mem::size_of_val(&verts) as u32,
+                    StrideInBytes: 16,
+                }]),
+            );
+            list.DrawInstanced(3, 1, 0, 0);
+
+            let barrier = D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                    Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                        pResource: std::mem::transmute_copy(&rt),
+                        Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                        StateBefore: D3D12_RESOURCE_STATE_RENDER_TARGET,
+                        StateAfter: D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    }),
+                },
+            };
+            list.ResourceBarrier(&[barrier]);
+            let mut fp = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+            dev.GetCopyableFootprints(&rt_desc, 0, 1, 0, Some(&mut fp), None, None, None);
+            let dst_loc = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(&rb),
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: fp },
+            };
+            let src_loc = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(&rt),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+            };
+            list.CopyTextureRegion(&dst_loc, 0, 0, 0, &src_loc, None);
+            list.Close().unwrap();
+
+            let cmd: ID3D12CommandList = windows::core::Interface::cast(&list).unwrap();
+            q.ExecuteCommandLists(&[Some(cmd)]);
+            q.Signal(&fence, 1).unwrap();
+            while fence.GetCompletedValue() < 1 {
+                std::thread::yield_now();
+            }
+
+            let mut rptr = std::ptr::null_mut();
+            rb.Map(0, None, Some(&mut rptr)).unwrap();
+            let base = rptr.cast::<u8>();
+            let pitch = fp.Footprint.RowPitch as usize;
+            let read_r = |x: usize, y: usize| -> f32 {
+                let off = y * pitch + x * 16;
+                f32::from_le_bytes([
+                    *base.add(off),
+                    *base.add(off + 1),
+                    *base.add(off + 2),
+                    *base.add(off + 3),
+                ])
+            };
+            let out = [read_r(0, 0), read_r(1, 0), read_r(0, 1), read_r(1, 1)];
+            rb.Unmap(0, None);
+            out
+        };
+
+        let warp = std::env::var("LARP_WARP").is_ok_and(|v| v == "1");
+        // Pixel (0,0): neighbor (1,0) diverged out of the branch. On per-lane-divergent hardware
+        // (e.g. NVIDIA) lane 1 is inactive in waveActiveBallot and not a helper, so the guard
+        // falls back to lane 0's own 74.0; under WARP's 4-wide whole-quad execution lane 1 stays
+        // active and legitimately computes 75.0.
+        if warp {
+            assert!(
+                pixels[0] == 74.0 || pixels[0] == 75.0,
+                "divergent non-helper source must be guarded or WQM-active: {pixels:?}"
+            );
+        } else {
+            assert_eq!(
+                pixels[0], 74.0,
+                "divergent non-helper source must fall back to own lane: {pixels:?}"
+            );
+        }
+        // Pixel (1,0): diverged out of branch -> keeps default 99.0.
+        assert_eq!(pixels[1], 99.0, "diverged pixel keeps else value: {pixels:?}");
+        // Pixel (0,1): active in branch, neighbor (1,1) is a true hardware helper lane -> reads helper's 77.0.
+        assert_eq!(pixels[2], 77.0, "true helper lane neighbor must be preserved: {pixels:?}");
+        // Pixel (1,1): outside triangle (helper lane) -> render target stays cleared at -1.0.
+        assert_eq!(pixels[3], -1.0, "helper pixel outside triangle must not write RT: {pixels:?}");
     }
 }

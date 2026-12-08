@@ -657,6 +657,22 @@ impl Module {
         self.blocks[block].term
     }
 
+    #[cfg(test)]
+    pub(crate) fn block_calls(&self) -> Vec<Vec<String>> {
+        self.blocks
+            .iter()
+            .map(|b| {
+                b.body
+                    .iter()
+                    .filter_map(|&id| match &self.insts[id as usize].op {
+                        Op::Call(f, _) => Some(self.funcs[*f as usize].name.clone()),
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
     pub fn md_str(&mut self, s: &str) -> Md {
         self.mds.push(MdDef::Str(s.into()));
         Md(self.mds.len() as u32 - 1)
