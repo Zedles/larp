@@ -3156,19 +3156,23 @@ impl Module {
     /// drivers). [`Self::merge`] keeps two such indices apart.
     fn heap_index_kinds(&self) -> Vec<u8> {
         let mut kinds = vec![0u8; self.insts.len()];
-        for inst in &self.insts {
-            let Op::Call(f, args) = &inst.op else { continue };
-            if !self.funcs[*f as usize].name.starts_with("dx.op.createHandleFromHeap") {
-                continue;
+        for blk in &self.blocks {
+            for &i in &blk.body {
+                let Op::Call(f, args) = &self.insts[i as usize].op else {
+                    continue;
+                };
+                if !self.funcs[*f as usize].name.starts_with("dx.op.createHandleFromHeap") {
+                    continue;
+                }
+                // (opcode, index, samplerHeap, nonUniformIndex)
+                let (Some(&V::Inst(index)), Some(&flag)) = (args.get(1), args.get(3)) else {
+                    continue;
+                };
+                kinds[index as usize] |= match self.int_k(flag) {
+                    Some((_, 0)) => UNIFORM_INDEX,
+                    _ => NON_UNIFORM_INDEX,
+                };
             }
-            // (opcode, index, samplerHeap, nonUniformIndex)
-            let (Some(&V::Inst(index)), Some(&flag)) = (args.get(1), args.get(3)) else {
-                continue;
-            };
-            kinds[index as usize] |= match self.int_k(flag) {
-                Some((_, 0)) => UNIFORM_INDEX,
-                _ => NON_UNIFORM_INDEX,
-            };
         }
         kinds
     }
@@ -4634,9 +4638,11 @@ mod tests {
                     let ddx = s.op(b, "unary.f32", Attr::ReadNone, f32t, 83, &[s1]);
                     s.m.select(b, c, ddx, old2)
                 }
-                // Negative 5: `WaveReadLaneFirst` (opcode 118) reads cross-lane -> keep `s1`.
+                // Negative 5: `WaveReadLaneFirst` (opcode 118) on a per-lane value reads cross-lane -> keep `s1`.
                 5 => {
-                    let s1 = s.m.select(b, c, xi, old1i);
+                    let tid = s.op(b, "threadIdInGroup.i32", Attr::ReadNone, i32t, 95, &[k0]);
+                    let per_lane = s.m.bin(b, Bin::Add, xi, tid);
+                    let s1 = s.m.select(b, c, per_lane, old1i);
                     let w1 = s.op(b, "waveReadLaneFirst.i32", Attr::ReadNone, i32t, 118, &[s1]);
                     let wf = s.m.cast(b, Cast::Bitcast, w1, f32t);
                     s.m.select(b, c, wf, old2)

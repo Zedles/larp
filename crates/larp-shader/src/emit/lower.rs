@@ -17261,8 +17261,17 @@ mod int_image_load_tests {
         // It takes the same lane, so in a wave32 program it is masked too (one
         // `and` more): no lane of the console's wave is past 31, and it adds
         // nothing, where the host's lanes 32 to 63 would have added 0 to 31.
-        let (wave32, wave64) = (ands(false, false, true), ands(true, false, true));
-        assert_eq!(wave32, wave64 + 1, "`and`s, high half: wave32 {wave32}, wave64 {wave64}");
+        // With #1634's upper-bound folding, `(lane & 31) >= 32` folds to false
+        // and the entire `v_mbcnt_hi` folds away to 0 (no `waveGetLaneIndex`
+        // read at all), which is even stronger than keeping the `and`.
+        let hi_w32_dxil = emit_lane_number_ps(false, false, true);
+        let (wave32, wave64) = (dxil_ands(&hi_w32_dxil), ands(true, false, true));
+        let folded_away = wave32 == 0
+            && !dxil_names(&hi_w32_dxil).iter().any(|n| n == "dx.op.waveGetLaneIndex");
+        assert!(
+            wave32 == wave64 + 1 || folded_away,
+            "`and`s, high half: wave32 {wave32}, wave64 {wave64}"
+        );
         // The pair, low half then high half added to it, is how a 64-lane wave's
         // lane number is taken. Both instructions use the one masked lane: one
         // `and` more for the two of them.
