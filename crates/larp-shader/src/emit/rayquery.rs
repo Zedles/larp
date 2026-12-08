@@ -53,6 +53,7 @@ struct Ray {
     origin: [V; 3],
     direction: [V; 3],
     tmin: V,
+    clamp_tmin: bool,
     /// As dwords: origin, direction, t min, t max.
     ray: [V; 8],
 }
@@ -117,25 +118,20 @@ impl<'a> Lower<'a> {
     /// The query of site `s` in the lanes `guard` lets through ([`Traced`]). Ends in a block
     /// of its own (`self.cur`).
     fn ray_query(&mut self, inst: &Inst, s: Synthetic, site: &sites::Site, guard: Option<V>) -> Result<Traced, Why> {
-        let Ray { handle, tmax, origin, direction, tmin, ray: _ } = self.site_ray(inst, s, site)?;
-        let (i1, i32t, f32t, void) = (self.s.t.i1, self.s.t.i32, self.s.t.f32, self.s.t.void);
+        let Ray { handle, tmax, origin, direction, tmin, clamp_tmin, ray: _ } = self.site_ray(inst, s, site)?;
+        let (i1, i32t, f32t) = (self.s.t.i1, self.s.t.i32, self.s.t.f32);
         let fls = self.s.m.bool(false);
         let no_t = self.s.m.f32(0);
         let gate = self.begin_guarded(guard);
         let c = self.cur;
-        let (valid, tmin) = self.ray_valid(tmin, tmax, origin, direction);
+        let (valid, tmin) = self.ray_valid(tmin, clamp_tmin, tmax, origin, direction);
         let (trace, walk, done, join) =
             (self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block());
         self.s.m.terminate(c, Term::CondBr(valid, trace, join));
         let flags = self.s.m.i32(site.flags | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES);
         let rq = self.s.op(trace, "allocateRayQuery", Attr::NoUnwind, i32t, 178, &[flags]);
         let mask = self.s.m.i32(site.mask);
-        let mut args = vec![rq, handle, flags, mask];
-        args.extend(origin);
-        args.push(tmin);
-        args.extend(direction);
-        args.push(tmax);
-        self.s.op(trace, "rayQuery_TraceRayInline", Attr::NoUnwind, void, 179, &args);
+        emit_trace_ray_inline(&mut self.s, trace, rq, handle, flags, mask, origin, tmin, direction, tmax);
         self.s.m.terminate(trace, Term::Br(walk));
         // Every candidate is an opaque triangle: nothing to decide between the steps.
         let more = self.s.op(walk, "rayQuery_Proceed.i1", Attr::NoUnwind, i1, 180, &[rq]);
@@ -183,6 +179,7 @@ impl<'a> Lower<'a> {
                 self.i32_of(v)?
             }
         };
+        let clamp_tmin = !matches!(site.tmin, Tmin::Const(f) if !f.is_nan() && f >= 0.0 && !f.is_sign_negative());
         bits.push(tmin_bits);
         let x: Vec<V> = bits.iter().map(|&b| self.as_float(b)).collect();
         Ok(Ray {
@@ -191,15 +188,16 @@ impl<'a> Lower<'a> {
             origin: [x[1], x[2], x[3]],
             direction: [x[4], x[5], x[6]],
             tmin: x[7],
+            clamp_tmin,
             // (as samples keep it: origin, direction, t min, t max)
             ray: [bits[1], bits[2], bits[3], bits[4], bits[5], bits[6], bits[7], bits[0]],
         })
     }
 
     /// Whether the ray is valid (every input ordered, `max(tmin, 0.0) <= tmax`), along with
-    /// `tmin` clamped to `>= 0.0` so `0.0 <= TMin <= TMax` holds unconditionally (in `self.cur`).
-    fn ray_valid(&mut self, tmin: V, tmax: V, origin: [V; 3], direction: [V; 3]) -> (V, V) {
-        emit_ray_valid(&mut self.s, self.cur, tmin, tmax, origin, direction)
+    /// non-negative `tmin` so `0.0 <= TMin <= TMax` holds unconditionally (in `self.cur`).
+    fn ray_valid(&mut self, tmin: V, clamp_tmin: bool, tmax: V, origin: [V; 3], direction: [V; 3]) -> (V, V) {
+        emit_ray_valid(&mut self.s, self.cur, tmin, clamp_tmin, tmax, origin, direction)
     }
 
     /// The root parameter slot and table dword of the structure view the scalar load at
@@ -225,12 +223,12 @@ impl<'a> Lower<'a> {
     /// lanes of the guard whose ray is valid; diagnostics builds count them.
     fn ray_trace(&mut self, inst: &Inst, b: usize, i: usize, s: Synthetic, site: &sites::Site) -> Result<(), Why> {
         let guard = self.guard(b, i)?;
-        let Ray { handle, tmax, origin, direction, tmin, mut ray } = self.site_ray(inst, s, site)?;
-        let (i32t, void) = (self.s.t.i32, self.s.t.void);
+        let Ray { handle, tmax, origin, direction, tmin, clamp_tmin, mut ray } = self.site_ray(inst, s, site)?;
+        let i32t = self.s.t.i32;
         let c = self.cur;
         let flags = self.s.m.i32(site.flags | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES);
         let rq = self.s.op(c, "allocateRayQuery", Attr::NoUnwind, i32t, 178, &[flags]);
-        let (valid, tmin) = self.ray_valid(tmin, tmax, origin, direction);
+        let (valid, tmin) = self.ray_valid(tmin, clamp_tmin, tmax, origin, direction);
         ray[6] = self.as_int(tmin);
         let traced = match guard {
             Some(g) => self.s.m.bin(c, Bin::And, g, valid),
@@ -239,12 +237,7 @@ impl<'a> Lower<'a> {
         let (trace, join) = (self.s.m.new_block(), self.s.m.new_block());
         self.s.m.terminate(c, Term::CondBr(traced, trace, join));
         let mask = self.s.m.i32(site.mask);
-        let mut args = vec![rq, handle, flags, mask];
-        args.extend(origin);
-        args.push(tmin);
-        args.extend(direction);
-        args.push(tmax);
-        self.s.op(trace, "rayQuery_TraceRayInline", Attr::NoUnwind, void, 179, &args);
+        emit_trace_ray_inline(&mut self.s, trace, rq, handle, flags, mask, origin, tmin, direction, tmax);
         if sites::counted() {
             self.body_count(trace, s, 0);
         }
@@ -532,21 +525,64 @@ impl<'a> Lower<'a> {
     }
 }
 
-/// Emits DXIL ray-validity checks (`tmin`, `origin`, `direction` ordered and
-/// `max(tmin, 0.0) <= tmax`) in block `c`, returning `(valid, clamped_tmin)`.
+#[cfg(test)]
+thread_local! {
+    static RECORDED_TRACE_TMIN: std::cell::RefCell<Option<(V, V, Vec<V>)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Emits `dx.op.rayQuery_TraceRayInline` (op 179) in `block` with `(rq, handle, flags, mask,
+/// origin, clamped_tmin, direction, tmax)`.
+#[allow(clippy::too_many_arguments)]
+fn emit_trace_ray_inline(
+    s: &mut crate::emit::shader::Shader,
+    block: usize,
+    rq: V,
+    handle: V,
+    flags: V,
+    mask: V,
+    origin: [V; 3],
+    clamped_tmin: V,
+    direction: [V; 3],
+    tmax: V,
+) {
+    let mut args = vec![rq, handle, flags, mask];
+    args.extend(origin);
+    args.push(clamped_tmin);
+    args.extend(direction);
+    args.push(tmax);
+    #[cfg(test)]
+    RECORDED_TRACE_TMIN.with(|slot| {
+        *slot.borrow_mut() = Some((origin[0], clamped_tmin, args.clone()));
+    });
+    s.op(block, "rayQuery_TraceRayInline", Attr::NoUnwind, s.t.void, 179, &args);
+}
+
+/// Emits DXIL ray-validity checks (`origin`, `direction` ordered, and when `clamp_tmin`
+/// is set `tmin` ordered and `select(tmin > 0.0, tmin, 0.0) <= tmax`; otherwise
+/// `tmin <= tmax` directly) in block `c`, returning `(valid, non_negative_tmin)`.
 fn emit_ray_valid(
     s: &mut crate::emit::shader::Shader,
     c: usize,
     tmin: V,
+    clamp_tmin: bool,
     tmax: V,
     origin: [V; 3],
     direction: [V; 3],
 ) -> (V, V) {
-    let tmin_ord = s.m.cmp(c, pred::ORD, tmin, tmin);
-    let zero_f = s.m.f32(0);
-    let clamped_tmin = s.op(c, "binary.f32", Attr::ReadNone, s.t.f32, 35, &[tmin, zero_f]);
-    let in_order = s.m.cmp(c, pred::OLE, clamped_tmin, tmax);
-    let mut valid = s.m.bin(c, Bin::And, tmin_ord, in_order);
+    let (mut valid, clamped_tmin) = if clamp_tmin {
+        let tmin_ord = s.m.cmp(c, pred::ORD, tmin, tmin);
+        let zero_f = s.m.f32(0);
+        // `fcmp ogt(tmin, +0.0)` with `select` guarantees `-0.0`, negative subnormals,
+        // and NaN produce canonical `+0.0` (`0x0000_0000`) across all drivers (some
+        // drivers implement DXIL `FMax(0.0, -0.0)` using `maxss` and return `-0.0`).
+        let tmin_pos = s.m.cmp(c, pred::OGT, tmin, zero_f);
+        let clamped_tmin = s.m.select(c, tmin_pos, tmin, zero_f);
+        let in_order = s.m.cmp(c, pred::OLE, clamped_tmin, tmax);
+        (s.m.bin(c, Bin::And, tmin_ord, in_order), clamped_tmin)
+    } else {
+        (s.m.cmp(c, pred::OLE, tmin, tmax), tmin)
+    };
     for &v in origin.iter().chain(&direction) {
         let ordered = s.m.cmp(c, pred::ORD, v, v);
         valid = s.m.bin(c, Bin::And, valid, ordered);
@@ -561,7 +597,7 @@ mod tests {
     use crate::emit::{HostShader, UserData, validator};
     use crate::native::HwStage;
 
-    fn build_ray_valid_shader() -> (HostShader, Vec<String>) {
+    fn build_ray_valid_shader(clamp_tmin: bool) -> (HostShader, Vec<String>) {
         let (dxil, ops) = recording(|| {
             let mut s = Shader::new(false);
             s.threads = Some([1, 1, 1]);
@@ -597,7 +633,7 @@ mod tests {
                 f.push(s.m.cast(b, Cast::Bitcast, v, f32t));
             }
             let (valid, clamped_tmin) =
-                emit_ray_valid(&mut s, b, f[0], f[1], [f[2], f[3], f[4]], [f[5], f[6], f[7]]);
+                emit_ray_valid(&mut s, b, f[0], clamp_tmin, f[1], [f[2], f[3], f[4]], [f[5], f[6], f[7]]);
             let valid_i32 = s.m.select(b, valid, one, zero);
             let clamped_i32 = s.m.cast(b, Cast::Bitcast, clamped_tmin, i32t);
             let (undef, four, mask) = (s.m.undef(i32t), s.m.i32(4), s.m.i8(0xF));
@@ -635,17 +671,95 @@ mod tests {
     }
 
     #[test]
-    fn ray_valid_emits_fmax_clamp_and_validates() {
-        let (mut shader, ops) = build_ray_valid_shader();
-        assert!(ops.iter().any(|op| op == "binary.f32"));
-        match validator::Validator::load(None) {
-            Ok(mut val) => val
-                .validate(&mut shader.dxil)
-                .expect("dxil.dll should accept ray_valid shader"),
-            Err(why) => assert!(
-                std::env::var_os("LARP_DXIL").is_none(),
-                "LARP_DXIL set but Validator::load failed: {why}"
-            ),
+    fn ray_valid_emits_select_clamp_and_validates() {
+        let (mut shader, ops) = build_ray_valid_shader(true);
+        assert!(!ops.iter().any(|op| op == "binary.f32"), "must use ogt+select instead of FMax");
+        #[cfg(windows)]
+        {
+            let explicit = validator::Validator::default_path();
+            if explicit.is_some() || std::env::var_os("LARP_DXIL").is_some() {
+                let mut val = validator::Validator::load(explicit.as_deref())
+                    .expect("Windows SDK / LARP_DXIL dxil.dll validator should load");
+                val.validate(&mut shader.dxil)
+                    .expect("dxil.dll should accept ray_valid shader");
+            }
+        }
+        #[cfg(not(windows))]
+        if let Ok(mut val) = validator::Validator::load(None) {
+            val.validate(&mut shader.dxil)
+                .expect("dxil.dll should accept ray_valid shader");
+        }
+    }
+
+    #[test]
+    fn trace_ray_inline_receives_clamped_tmin_only_when_clamped() {
+        for clamp_tmin in [true, false] {
+            RECORDED_TRACE_TMIN.with(|slot| *slot.borrow_mut() = None);
+            let ((tmin, clamped_tmin, mut container), ops) = recording(|| {
+                let mut s = Shader::new(false);
+                s.threads = Some([1, 1, 1]);
+                s.user_data = 8;
+                let b = s.entry;
+                let f32t = s.t.f32;
+                let (i32t, zero, one) = (s.t.i32, s.m.i32(0), s.m.i32(1));
+                let h_ud = s.user_data_handle();
+                let row0 =
+                    s.op(b, "cbufferLoadLegacy.i32", Attr::ReadOnly, s.t.cbuf_ret, 59, &[h_ud, zero]);
+                let raw0 = s.m.extract(b, row0, 0);
+                let raw1 = s.m.extract(b, row0, 1);
+                let tmin_raw = s.m.cast(b, Cast::Bitcast, raw0, f32t);
+                let tmin = if clamp_tmin { tmin_raw } else { s.m.f32(0) };
+                let tmax = s.m.cast(b, Cast::Bitcast, raw1, f32t);
+                let origin = [s.m.f32(0); 3];
+                let direction = [s.m.f32(0), s.m.f32(0), s.m.f32(1.0f32.to_bits())];
+                let (valid, clamped_tmin) =
+                    emit_ray_valid(&mut s, b, tmin, clamp_tmin, tmax, origin, direction);
+                let (trace, exit) = (s.m.new_block(), s.m.new_block());
+                s.m.terminate(b, Term::CondBr(valid, trace, exit));
+                let handle = s.rtas_handle(0);
+                let flags = s.m.i32(RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES);
+                let rq = s.op(trace, "allocateRayQuery", Attr::NoUnwind, i32t, 178, &[flags]);
+                emit_trace_ray_inline(
+                    &mut s,
+                    trace,
+                    rq,
+                    handle,
+                    flags,
+                    one,
+                    origin,
+                    clamped_tmin,
+                    direction,
+                    tmax,
+                );
+                s.m.terminate(trace, Term::Br(exit));
+                s.m.terminate(exit, Term::Ret);
+                (tmin, clamped_tmin, s.finish())
+            });
+
+            let (_, recorded_tmin, trace_args) = RECORDED_TRACE_TMIN
+                .with(|slot| slot.borrow_mut().take())
+                .expect("TraceRayInline args recorded");
+            // Args after opcode: [0]=rq, [1]=handle, [2]=flags, [3]=mask, [4..7]=origin, [7]=TMin, [8..11]=dir, [11]=TMax
+            assert_eq!(trace_args.len(), 12);
+            assert_eq!(trace_args[7], clamped_tmin, "TraceRayInline TMin arg (index 7) must be clamped_tmin");
+            assert_eq!(recorded_tmin, clamped_tmin);
+            if clamp_tmin {
+                assert_ne!(clamped_tmin, tmin, "clamped tmin must differ from raw register tmin");
+            } else {
+                assert_eq!(clamped_tmin, tmin, "non-negative constant tmin stays un-clamped");
+            }
+            assert!(!ops.iter().any(|op| op == "binary.f32"), "must not emit FMax");
+            assert!(!container.is_empty());
+            #[cfg(windows)]
+            {
+                let explicit = validator::Validator::default_path();
+                if explicit.is_some() || std::env::var_os("LARP_DXIL").is_some() {
+                    let mut val = validator::Validator::load(explicit.as_deref())
+                        .expect("Windows SDK / LARP_DXIL dxil.dll validator should load");
+                    val.validate(&mut container)
+                        .expect("dxil.dll should validate TraceRayInline shader");
+                }
+            }
         }
     }
 
@@ -757,7 +871,7 @@ mod tests {
             }
         }
 
-        let (shader, _) = build_ray_valid_shader();
+        let (shader, _) = build_ray_valid_shader(true);
         let ray_case = |tmin: f32, tmax: f32, origin: [f32; 3], dir: [f32; 3]| -> [u32; 8] {
             [
                 tmin.to_bits(),
@@ -770,54 +884,158 @@ mod tests {
                 dir[2].to_bits(),
             ]
         };
-        let cases: &[(&str, [u32; 8], u32, Option<u32>)] = &[
+        #[derive(Clone, Copy)]
+        enum ExpectTmin {
+            Any,
+            Exact(u32),
+            IfValidZero { raw_tmax: u32 },
+        }
+        let cases: &[(&str, [u32; 8], Option<u32>, ExpectTmin)] = &[
             (
                 "negative_tmin_valid_clamps_to_zero",
                 ray_case(-1.0, 10.0, [0.0; 3], [0.0, 0.0, 1.0]),
-                1,
-                Some(0),
+                Some(1),
+                ExpectTmin::Exact(0),
             ),
             (
                 "negative_tmin_negative_tmax_invalid",
                 ray_case(-1.0, -0.5, [0.0; 3], [0.0, 0.0, 1.0]),
-                0,
                 Some(0),
+                ExpectTmin::Exact(0),
             ),
             (
                 "nan_tmin_rejected_despite_fmax",
                 ray_case(f32::NAN, 10.0, [0.0; 3], [0.0, 0.0, 1.0]),
-                0,
-                None,
+                Some(0),
+                ExpectTmin::Any,
+            ),
+            (
+                "negative_nan_tmin_rejected",
+                ray_case(f32::from_bits(0xFFC0_0000), 1.0, [0.0; 3], [0.0, 0.0, 1.0]),
+                Some(0),
+                ExpectTmin::Any,
+            ),
+            (
+                "snan_tmin_rejected",
+                ray_case(f32::from_bits(0x7F80_0001), 1.0, [0.0; 3], [0.0, 0.0, 1.0]),
+                Some(0),
+                ExpectTmin::Any,
+            ),
+            (
+                "nan_tmax_rejected",
+                ray_case(0.5, f32::NAN, [0.0; 3], [0.0, 0.0, 1.0]),
+                Some(0),
+                ExpectTmin::Exact(0.5f32.to_bits()),
+            ),
+            (
+                "nan_tmax_negative_tmin_rejected",
+                ray_case(-1.0, f32::NAN, [0.0; 3], [0.0, 0.0, 1.0]),
+                Some(0),
+                ExpectTmin::Exact(0),
+            ),
+            (
+                "snan_tmax_rejected",
+                ray_case(0.5, f32::from_bits(0x7F80_0001), [0.0; 3], [0.0, 0.0, 1.0]),
+                Some(0),
+                ExpectTmin::Any,
+            ),
+            (
+                "positive_tmin_gt_tmax_rejected",
+                ray_case(2.0, 1.0, [0.0; 3], [0.0, 0.0, 1.0]),
+                Some(0),
+                ExpectTmin::Exact(2.0f32.to_bits()),
+            ),
+            (
+                "tmin_eq_tmax_valid",
+                ray_case(1.0, 1.0, [0.0; 3], [0.0, 0.0, 1.0]),
+                Some(1),
+                ExpectTmin::Exact(1.0f32.to_bits()),
+            ),
+            (
+                "negative_tmin_zero_tmax_valid",
+                ray_case(-1.0, 0.0, [0.0; 3], [0.0, 0.0, 1.0]),
+                Some(1),
+                ExpectTmin::Exact(0),
+            ),
+            (
+                "negative_tmin_neg_zero_tmax_valid",
+                ray_case(-1.0, f32::from_bits(0x8000_0000), [0.0; 3], [0.0, 0.0, 1.0]),
+                Some(1),
+                ExpectTmin::Exact(0),
             ),
             (
                 "neg_zero_tmin_clamps_non_negative",
                 ray_case(f32::from_bits(0x8000_0000), 0.0, [0.0; 3], [0.0, 0.0, 1.0]),
-                1,
-                Some(0),
+                Some(1),
+                ExpectTmin::Exact(0),
+            ),
+            (
+                "negative_denorm_tmin_clamps_non_negative",
+                ray_case(f32::from_bits(0x8000_0001), 1.0, [0.0; 3], [0.0, 0.0, 1.0]),
+                Some(1),
+                ExpectTmin::Exact(0),
+            ),
+            (
+                "positive_denorm_tmin_zero_tmax",
+                ray_case(f32::from_bits(0x0000_0001), 0.0, [0.0; 3], [0.0, 0.0, 1.0]),
+                None,
+                ExpectTmin::IfValidZero { raw_tmax: 0 },
+            ),
+            (
+                "neg_inf_tmin_clamps",
+                ray_case(f32::NEG_INFINITY, 1.0, [0.0; 3], [0.0, 0.0, 1.0]),
+                Some(1),
+                ExpectTmin::Exact(0),
+            ),
+            (
+                // `FMax(0.0, +inf) = +inf` and `ole(+inf, +inf)` is true, so `(+inf, +inf)`
+                // stays valid with `TMin = TMax = +inf`.
+                "pos_inf_tmin_pos_inf_tmax",
+                ray_case(f32::INFINITY, f32::INFINITY, [0.0; 3], [0.0, 0.0, 1.0]),
+                Some(1),
+                ExpectTmin::Exact(f32::INFINITY.to_bits()),
             ),
             (
                 "positive_tmin_preserved",
                 ray_case(0.5, 1.0, [0.0; 3], [0.0, 0.0, 1.0]),
-                1,
-                Some(0.5f32.to_bits()),
+                Some(1),
+                ExpectTmin::Exact(0.5f32.to_bits()),
             ),
             (
                 "positive_inf_tmax_remains_valid",
                 ray_case(0.5, f32::INFINITY, [0.0; 3], [0.0, 0.0, 1.0]),
-                1,
-                Some(0.5f32.to_bits()),
+                Some(1),
+                ExpectTmin::Exact(0.5f32.to_bits()),
             ),
             (
-                "nan_origin_rejected",
+                "nan_origin_x_rejected",
                 ray_case(0.5, 1.0, [f32::NAN, 0.0, 0.0], [0.0, 0.0, 1.0]),
-                0,
-                None,
+                Some(0),
+                ExpectTmin::Any,
             ),
             (
-                "nan_direction_rejected",
+                "nan_origin_z_rejected",
+                ray_case(0.5, 1.0, [0.0, 0.0, f32::NAN], [0.0, 0.0, 1.0]),
+                Some(0),
+                ExpectTmin::Any,
+            ),
+            (
+                "nan_direction_x_rejected",
+                ray_case(0.5, 1.0, [0.0; 3], [f32::NAN, 0.0, 1.0]),
+                Some(0),
+                ExpectTmin::Any,
+            ),
+            (
+                "nan_direction_y_rejected",
                 ray_case(0.5, 1.0, [0.0; 3], [0.0, f32::NAN, 1.0]),
-                0,
-                None,
+                Some(0),
+                ExpectTmin::Any,
+            ),
+            (
+                "nan_direction_z_rejected",
+                ray_case(0.5, 1.0, [0.0; 3], [0.0, 0.0, f32::NAN]),
+                Some(0),
+                ExpectTmin::Any,
             ),
         ];
 
@@ -896,9 +1114,23 @@ mod tests {
                 slice
             };
             for ((name, _, want_valid, want_tmin), [got_valid, got_tmin]) in cases.iter().zip(got) {
-                assert_eq!(got_valid, *want_valid, "{label}/{name}: valid mismatch");
-                if let Some(want_tmin) = want_tmin {
-                    assert_eq!(got_tmin, *want_tmin, "{label}/{name}: clamped tmin bits mismatch");
+                if let Some(want_valid) = want_valid {
+                    assert_eq!(got_valid, *want_valid, "{label}/{name}: valid mismatch");
+                }
+                match *want_tmin {
+                    ExpectTmin::Any => {}
+                    ExpectTmin::Exact(want) => {
+                        assert_eq!(got_tmin, want, "{label}/{name}: clamped tmin bits mismatch");
+                    }
+                    ExpectTmin::IfValidZero { raw_tmax } => {
+                        if got_valid != 0 {
+                            assert!(
+                                f32::from_bits(got_tmin) <= f32::from_bits(raw_tmax)
+                                    && (got_tmin & 0x8000_0000) == 0,
+                                "{label}/{name}: valid ray got out-of-range clamped tmin {got_tmin:#x}"
+                            );
+                        }
+                    }
                 }
             }
             ran += 1;
