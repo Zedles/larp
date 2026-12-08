@@ -2210,6 +2210,7 @@ pub(super) fn discard_motion() {
     // `[` / `]` adjustment) would read the ADS-scaled sensitivity.
     ARMED_AIMING.store(false, Ordering::Relaxed);
     crate::mousehook::clear_motion();
+    *RADIAL_WHEEL.lock().unwrap_or_else(|e| e.into_inner()) = None;
     let mut f = LOOK_FILTER.lock().unwrap_or_else(|e| e.into_inner());
     f.vx = 0.0;
     f.vy = 0.0;
@@ -3442,6 +3443,52 @@ fn advance_drag(slot: &mut Option<(f32, f32)>, held: bool, dx: f32, dy: f32, ran
     Some(drag_output(pos))
 }
 
+/// Positional unit-disc mouse selector for the radial weapon / equipment / radio
+/// wheel (`hud_quick_select`, #3172). Unlike `smooth_mouse_stick` (velocity
+/// filtered with a 40 ms decay to center), this holds the pointer's position on
+/// the unit circle while the mouse rests and lets circular sweeps glide around
+/// all slots without fighting velocity tangents.
+const RADIAL_WHEEL_BASE_COUNTS: f32 = 140.0;
+const RADIAL_WHEEL_DEADZONE: f32 = 0.20;
+const RADIAL_WHEEL_STICK_MIN: f32 = 0.35;
+
+static RADIAL_WHEEL: Mutex<Option<(f32, f32)>> = Mutex::new(None);
+
+fn radial_wheel_range(sens: f32) -> f32 {
+    (RADIAL_WHEEL_BASE_COUNTS / sens.clamp(0.2, 5.0)).clamp(35.0, 500.0)
+}
+
+fn radial_wheel_output(pos: (f32, f32)) -> (f32, f32) {
+    let len = pos.0.hypot(pos.1);
+    if len < RADIAL_WHEEL_DEADZONE {
+        return (0.0, 0.0);
+    }
+    let frac = ((len - RADIAL_WHEEL_DEADZONE) / (1.0 - RADIAL_WHEEL_DEADZONE)).min(1.0);
+    let out = RADIAL_WHEEL_STICK_MIN + (1.0 - RADIAL_WHEEL_STICK_MIN) * frac;
+    (pos.0 / len * out, pos.1 / len * out)
+}
+
+/// Advances the radial wheel selector: while `active`, starts at center `(0, 0)`
+/// and integrates raw mouse counts `(dx, -dy)` (never Y-inverted) onto the unit
+/// circle; when `active` becomes `false`, resets to `None` and reports whether
+/// the wheel just closed so callers can clear stale look motion.
+fn advance_radial_wheel(
+    slot: &mut Option<(f32, f32)>,
+    active: bool,
+    dx: f32,
+    dy: f32,
+    range: f32,
+) -> (Option<(f32, f32)>, bool) {
+    if !active {
+        let was_active = slot.take().is_some();
+        return (None, was_active);
+    }
+    let cur = slot.unwrap_or((0.0, 0.0));
+    let pos = normalize_unit_circle(cur.0 + dx / range, cur.1 - dy / range);
+    *slot = Some(pos);
+    (Some(radial_wheel_output(pos)), false)
+}
+
 fn drag_range() -> f32 {
     match DRAG_RANGE_BITS.load(Ordering::Relaxed) {
         0 => DEFAULT_DRAG_RANGE,
@@ -3709,9 +3756,24 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
             advance_drag(&mut d.right, right_drag_held, dx, dy, range, invert_y),
         )
     };
+    let wheel_active =
+        wheel_open && captured && !map_open && !right_drag_held && !left_drag_held && !flight_mouse;
+    let (wheel_stick, wheel_just_closed) = {
+        let mut w = RADIAL_WHEEL.lock().unwrap_or_else(|e| e.into_inner());
+        advance_radial_wheel(&mut w, wheel_active, dx, dy, radial_wheel_range(look_sensitivity()))
+    };
+    if wheel_just_closed {
+        crate::mousehook::clear_motion();
+        let mut f = LOOK_FILTER.lock().unwrap_or_else(|e| e.into_inner());
+        f.vx = 0.0;
+        f.vy = 0.0;
+        f.last = None;
+        f.last_motion = None;
+    }
     // With the direct camera (LARP_MOUSE_CAMERA=direct) live, the mouse turns the camera
-    // itself (`mousehook`), not the stick; in menus, the map, the weapon wheel, and while
-    // holding `right_stick_mouse` (Alt) for minigames it stays here.
+    // itself (`mousehook`), not the stick; on the radial wheel a positional unit-disc
+    // selector holds the chosen slot without snapping back to center (#3172); in menus,
+    // the map, and while holding `right_stick_mouse` (Alt) for minigames it uses the stick.
     let (mut rx, mut ry) = if let Some(r) = right_drag {
         r
     } else if left_drag.is_some() {
@@ -3721,6 +3783,8 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         left_x = stronger(left_x, mx);
         left_y = stronger(left_y, my);
         (0.0, 0.0)
+    } else if let Some(w) = wheel_stick {
+        w
     } else if !rs_mouse_held && crate::mousehook::camera_live() {
         (0.0, 0.0)
     } else if crate::mapmouse::wheel_only() && MAP_OPEN_HINT.load(Ordering::Relaxed) {
@@ -5773,5 +5837,78 @@ mod tests {
         assert_eq!(ijkl_right_stick(&[ks(b'J')], true, &cfg.flight), (0.0, 0.0));
         assert_eq!(ijkl_right_stick(&[ks(b'K')], true, &cfg.flight), (0.0, 0.0));
         assert_eq!(ijkl_right_stick(&[ks(b'L')], true, &cfg.flight), (0.0, 0.0));
+    }
+
+    #[test]
+    fn radial_wheel_holds_sector_when_mouse_rests_and_never_snaps_to_center() {
+        let mut slot = None;
+        let range = radial_wheel_range(1.0);
+
+        // Opening the wheel with no motion stays centered inside deadzone.
+        let (out, closed) = advance_radial_wheel(&mut slot, true, 0.0, 0.0, range);
+        assert_eq!(out, Some((0.0, 0.0)));
+        assert!(!closed);
+
+        // Micro-jitter inside RADIAL_WHEEL_DEADZONE stays centered.
+        let (out, _) = advance_radial_wheel(&mut slot, true, 10.0, -5.0, range);
+        assert_eq!(out, Some((0.0, 0.0)));
+
+        // Flicking up-right selects the NE sector (mouse up = -dy -> +ry).
+        let (out, _) = advance_radial_wheel(&mut slot, true, 120.0, -120.0, range);
+        let (rx, ry) = out.expect("active wheel stick");
+        assert!(rx > 0.5 && ry > 0.5, "expected NE sector, got ({rx}, {ry})");
+        let len = rx.hypot(ry);
+        assert!(len >= RADIAL_WHEEL_STICK_MIN && len <= 1.001, "len={len}");
+
+        // Resting the mouse across many polls keeps the exact sector (no 40 ms snap-back).
+        for _ in 0..50 {
+            let (held, closed) = advance_radial_wheel(&mut slot, true, 0.0, 0.0, range);
+            assert_eq!(held, Some((rx, ry)));
+            assert!(!closed);
+        }
+
+        // Closing the wheel resets cleanly and signals `just_closed` once.
+        let (out, closed) = advance_radial_wheel(&mut slot, false, 0.0, 0.0, range);
+        assert_eq!(out, None);
+        assert!(closed);
+        assert_eq!(slot, None);
+        let (out, closed) = advance_radial_wheel(&mut slot, false, 0.0, 0.0, range);
+        assert_eq!(out, None);
+        assert!(!closed);
+    }
+
+    #[test]
+    fn radial_wheel_circular_sweep_glides_through_all_four_quadrants() {
+        let mut slot = None;
+        let range = radial_wheel_range(1.0);
+
+        // Start at East (+x, 0)
+        let (out, _) = advance_radial_wheel(&mut slot, true, range, 0.0, range);
+        let (rx, ry) = out.unwrap();
+        assert!(rx > 0.95 && ry.abs() < 0.05, "East: ({rx}, {ry})");
+
+        // Sweep counter-clockwise: up -> North (0, +y)
+        let (out, _) = advance_radial_wheel(&mut slot, true, -range, -range, range);
+        let (rx, ry) = out.unwrap();
+        assert!(rx.abs() < 0.05 && ry > 0.95, "North: ({rx}, {ry})");
+
+        // Sweep to West (-x, 0)
+        let (out, _) = advance_radial_wheel(&mut slot, true, -range, range, range);
+        let (rx, ry) = out.unwrap();
+        assert!(rx < -0.95 && ry.abs() < 0.05, "West: ({rx}, {ry})");
+
+        // Sweep to South (0, -y)
+        let (out, _) = advance_radial_wheel(&mut slot, true, range, range, range);
+        let (rx, ry) = out.unwrap();
+        assert!(rx.abs() < 0.05 && ry < -0.95, "South: ({rx}, {ry})");
+    }
+
+    #[test]
+    fn radial_wheel_range_scales_inversely_with_sensitivity_and_clamps() {
+        assert!((radial_wheel_range(1.0) - RADIAL_WHEEL_BASE_COUNTS).abs() < 0.01);
+        assert!(radial_wheel_range(2.0) < radial_wheel_range(1.0));
+        assert!(radial_wheel_range(0.5) > radial_wheel_range(1.0));
+        assert!(radial_wheel_range(100.0) >= 35.0);
+        assert!(radial_wheel_range(0.01) <= 500.0);
     }
 }
