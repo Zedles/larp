@@ -53,6 +53,10 @@ const BLEND_US: u64 = 1_500;
 /// Maximum age of the cached radial-wheel hint before falling back to a live HUD check.
 const RADIAL_HINT_MAX_AGE_US: u64 = 50_000;
 
+/// The mapped title image once its build-1.0.2.1 prologue matched (0: not matched).
+/// Populated whenever MnK is enabled so HUD/wheel queries work under both
+/// `LARP_MOUSE_CAMERA=direct` and `LARP_MOUSE_CAMERA=stick`.
+static IMAGE_BASE: AtomicUsize = AtomicUsize::new(0);
 /// The image, once the look hook is in (0: not hooked).
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static AFTER: AtomicUsize = AtomicUsize::new(0);
@@ -306,7 +310,7 @@ unsafe fn hud_table(base: usize) -> Option<(u64, usize)> {
 /// Whether the title shows its weapon / equipment / radio wheel
 /// (`hud_quick_select`), and no pause or shop menu.
 pub fn is_radial_wheel_active() -> bool {
-    let base = BASE.load(Ordering::Acquire);
+    let base = IMAGE_BASE.load(Ordering::Acquire);
     if base == 0 {
         return false;
     }
@@ -338,15 +342,21 @@ pub fn is_radial_wheel_active() -> bool {
 /// # Safety
 /// `base` is the mapped title image and no title thread runs yet.
 pub unsafe fn install(base: usize) {
-    if !*WANTED {
+    if !mouse::mnk_enabled() {
         return;
     }
     let found = bytes(base, LOOK_PULL, LOOK_PULL_PROLOGUE.len());
     if found != LOOK_PULL_PROLOGUE {
-        tracing::warn!(
-            ?found,
-            "mouse camera: the title's look function differs (another build?): the mouse stays on the right stick"
-        );
+        if *WANTED {
+            tracing::warn!(
+                ?found,
+                "mouse camera: the title's look function differs (another build?): the mouse stays on the right stick"
+            );
+        }
+        return;
+    }
+    IMAGE_BASE.store(base, Ordering::Release);
+    if !*WANTED {
         return;
     }
     let stub = match callhook::after_stub(look_returned) {
