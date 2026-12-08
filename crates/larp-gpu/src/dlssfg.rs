@@ -1568,14 +1568,18 @@ impl Presenting {
     }
 
     /// Waits until every list of ours has run (bounded: a removed device
-    /// never signals).
-    fn wait(&self) {
+    /// never signals): whether they all have.
+    #[must_use]
+    fn wait(&self) -> bool {
         let until = Instant::now() + Duration::from_secs(2);
         // SAFETY: our fence.
-        while unsafe { self.fence.GetCompletedValue() } < self.sent && Instant::now() < until {
+        let done = || unsafe { self.fence.GetCompletedValue() } >= self.sent;
+        while !done() && Instant::now() < until {
             std::thread::sleep(Duration::from_micros(200));
         }
+        done()
     }
+
 
     /// Our pictures for a frame of this size and format, with `count`
     /// generated ones, and our copies for the planes `over` it.
@@ -2053,8 +2057,17 @@ fn switch(
             // The last frame's own picture before the caller presents this
             // one; then nothing of ours runs when all of it is released.
             p.catch_up(host);
-            p.wait();
+            let ran = p.wait();
             p.land();
+            if !ran {
+                // Lists of ours may still name its pictures, panels and
+                // allocators: keep them for the run rather than release them
+                // under the card. The device is gone if this fires.
+                tracing::warn!(
+                    "frame generation: off while lists of ours had not run after 2 s; their objects are kept"
+                );
+                std::mem::forget(p);
+            }
         }
         forget_inputs();
         GENERATED_EACH.store(0, Relaxed);
@@ -2531,15 +2544,24 @@ pub(crate) fn present(
 
 /// The swap chain's buffers are about to be made again: nothing of ours
 /// waits to be shown, and no list of ours that names a buffer still runs.
-pub(crate) fn before_resize() {
+/// False when a list did not finish in time; the caller must not make the
+/// buffers again.
+pub(crate) fn before_resize() -> bool {
     let mut presenting = held(&PRESENTING);
-    let Some(p) = presenting.as_mut() else { return };
+    let Some(p) = presenting.as_mut() else { return true };
+    let ran = p.wait();
+    // Only a completed wait may drop what still waits: a timed-out wait
+    // defers the remake, and the pacer still has to show those pictures on
+    // the old buffers (and the lists that named them may still run).
+    if !ran {
+        return false;
+    }
     DROPPED.fetch_add(p.waiting.len() as u64, Relaxed);
     p.waiting.clear();
     p.anchor = None;
     p.anew = true;
     p.earlier = None;
-    p.wait();
+    true
 }
 
 /// Whether the steps between shown pictures start when the card has made
