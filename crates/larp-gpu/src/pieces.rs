@@ -111,8 +111,8 @@
 //! title's premises the design rests on.
 
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, Ordering::Relaxed};
-use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering, Ordering::Relaxed};
+use std::sync::{Arc, Condvar, Mutex, RwLock, Weak};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
@@ -152,7 +152,11 @@ pub fn open(base: usize, len: usize) {
     let slots = len as u64 / LARGE;
     RANGE[0].store(base as u64, Relaxed);
     RANGE[1].store(slots * LARGE, Relaxed);
-    *SHADOWS.write().unwrap_or_else(|e| e.into_inner()) = vec![None; slots as usize];
+    {
+        let mut shadows = SHADOWS.write().unwrap_or_else(|e| e.into_inner());
+        *shadows = vec![None; slots as usize];
+        SHADOWS_EPOCH.fetch_add(1, Ordering::Release);
+    }
     tracing::debug!(
         base = format_args!("{base:#x}"),
         len = format_args!("{:#x}", slots * LARGE),
@@ -250,6 +254,11 @@ struct Buffer {
     slots: u32,
     /// A large buffer's free units: first unit → units, apart.
     free: Option<BTreeMap<u32, u32>>,
+    /// Upper bound on the largest contiguous free run in `free` (0 for own
+    /// buffers): lets [`State::room`] skip full or overly fragmented large
+    /// buffers in O(1) without scanning their `BTreeMap`, while preserving
+    /// exact first-fit placement.
+    max_free: u32,
     /// A large buffer that is a reserved one: its memory follows its
     /// pieces' spans.
     sparse: Option<Arc<crate::sparse::Sparse>>,
@@ -318,9 +327,167 @@ fn state() -> std::sync::MutexGuard<'static, Option<State>> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Lock-free counting filter mirroring the keys currently in `State::by_object`.
+///
+/// Updated strictly under `STATE` whenever `by_object` gains or loses a key. A
+/// zero bucket proves `object` is absent from `by_object`, letting non-arena
+/// `make` and `ended` calls skip `STATE.lock()` with a single atomic load.
+const OBJECT_FILTER_BUCKETS: usize = 16_384; // 64 KiB
+
+struct ObjectFilter {
+    counts: [AtomicU32; OBJECT_FILTER_BUCKETS],
+}
+
+impl ObjectFilter {
+    const fn new() -> Self {
+        Self {
+            counts: [const { AtomicU32::new(0) }; OBJECT_FILTER_BUCKETS],
+        }
+    }
+
+    #[inline]
+    fn bucket(object: usize) -> usize {
+        let mut x = object as u64;
+        x ^= x >> 30;
+        x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        x ^= x >> 27;
+        x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
+        x ^= x >> 31;
+        (x as usize) & (OBJECT_FILTER_BUCKETS - 1)
+    }
+
+    #[inline]
+    fn inc(&self, object: usize) {
+        self.counts[Self::bucket(object)].fetch_add(1, Ordering::AcqRel);
+    }
+
+    #[inline]
+    fn dec(&self, object: usize) {
+        let prev = self.counts[Self::bucket(object)].fetch_sub(1, Ordering::AcqRel);
+        debug_assert!(prev > 0);
+    }
+
+    #[inline]
+    fn may_contain(&self, object: usize) -> bool {
+        self.counts[Self::bucket(object)].load(Ordering::Acquire) != 0
+    }
+}
+
+static OBJECT_FILTER: ObjectFilter = ObjectFilter::new();
+
+/// Publishes `object -> address` in `map` while maintaining `filter`'s
+/// conservative bucket counts: increments `filter` *before* inserting a new
+/// key so lock-free `may_contain` readers can never observe `false` once the
+/// entry is visible.
+fn by_object_publish(
+    map: &mut crate::host::FastMap<usize, u64>,
+    filter: &ObjectFilter,
+    object: usize,
+    address: u64,
+) {
+    match map.entry(object) {
+        std::collections::hash_map::Entry::Occupied(mut e) => {
+            e.insert(address);
+        }
+        std::collections::hash_map::Entry::Vacant(e) => {
+            filter.inc(object);
+            e.insert(address);
+        }
+    }
+}
+
+/// Removes `object` from `map` (when `expected` is `None` or matches the
+/// current address) and decrements `filter` only after removal so lock-free
+/// readers never see a zero bucket while the entry is still present.
+fn by_object_remove_if(
+    map: &mut crate::host::FastMap<usize, u64>,
+    filter: &ObjectFilter,
+    object: usize,
+    expected: Option<u64>,
+) -> bool {
+    let matches = match (expected, map.get(&object)) {
+        (Some(addr), Some(&cur)) => cur == addr,
+        (None, Some(_)) => true,
+        _ => false,
+    };
+    if matches {
+        map.remove(&object);
+        filter.dec(object);
+        true
+    } else {
+        false
+    }
+}
+
+#[derive(Clone)]
+struct ShadowSlot {
+    shadow: Arc<Shadow>,
+    /// Large 256 MiB piece buffers remain installed for the lifetime of the
+    /// range (`open`), so worker threads can cache them in TLS without ever
+    /// retaining released `Rest::Own` buffers.
+    large: bool,
+}
+
+/// Generation counter governing the lifetime of [`LOCAL_SHADOWS`] TLS caches.
+///
+/// Lifetime & invalidation invariant:
+/// - Only [`open`] resets/replaces [`SHADOWS`], and it increments `SHADOWS_EPOCH`
+///   with `Ordering::Release` while holding `SHADOWS.write()`.
+/// - Within an epoch, `large` (256 MiB) slots are write-once and remain installed
+///   for the full lifetime of that epoch (`Rest::Own` buffers have `large == false`
+///   and are never stored in [`LOCAL_SHADOWS`]).
+/// - [`LOCAL_SHADOWS`] holds only `Weak<Shadow>` references, so an idle worker
+///   thread never pins an old 256 MiB buffer after [`open`] drops the previous
+///   epoch's strong `Arc<Shadow>` entries.
+/// - Readers load `epoch = SHADOWS_EPOCH.load(Ordering::Acquire)` before consulting
+///   [`LOCAL_SHADOWS`]: a mismatch clears all cached slots before lookup, and on
+///   a TLS miss the reader re-checks `SHADOWS_EPOCH` (`Acquire`) before storing a
+///   downgraded `Weak<Shadow>` so a slot fetched before a concurrent [`open`] can
+///   never be cached under the new epoch.
+static SHADOWS_EPOCH: AtomicU64 = AtomicU64::new(0);
+
 /// The host copy object of each slot (an own buffer's in each of its
 /// slots), read at every bind without the state's lock.
-static SHADOWS: RwLock<Vec<Option<Arc<Shadow>>>> = RwLock::new(Vec::new());
+static SHADOWS: RwLock<Vec<Option<ShadowSlot>>> = RwLock::new(Vec::new());
+
+struct LocalShadows<T = Shadow> {
+    epoch: u64,
+    slots: Vec<Option<Weak<T>>>,
+}
+
+impl<T> LocalShadows<T> {
+    const fn new() -> Self {
+        Self {
+            epoch: 0,
+            slots: Vec::new(),
+        }
+    }
+
+    fn get_or_reset(&mut self, epoch: u64, slot: usize) -> Option<Arc<T>> {
+        if self.epoch != epoch {
+            self.slots.clear();
+            self.epoch = epoch;
+            return None;
+        }
+        self.slots.get(slot).and_then(|s| s.as_ref()).and_then(Weak::upgrade)
+    }
+
+    fn store(&mut self, epoch: u64, slot: usize, shadow: &Arc<T>) {
+        if self.epoch != epoch {
+            self.slots.clear();
+            self.epoch = epoch;
+        }
+        if self.slots.len() <= slot {
+            self.slots.resize(slot + 1, None);
+        }
+        self.slots[slot] = Some(Arc::downgrade(shadow));
+    }
+}
+
+thread_local! {
+    static LOCAL_SHADOWS: std::cell::RefCell<LocalShadows> =
+        const { std::cell::RefCell::new(LocalShadows::new()) };
+}
 
 fn slot_of(address: u64) -> u32 {
     ((address - RANGE[0].load(Relaxed)) / LARGE) as u32
@@ -358,8 +525,10 @@ impl State {
             add(SETTLED, 1);
             match rest {
                 Rest::Units(slot, first, n, span) => {
-                    if let Some(free) = self.buffers.get_mut(&slot).and_then(|b| b.free.as_mut()) {
-                        give(free, first, n);
+                    if let Some(b) = self.buffers.get_mut(&slot)
+                        && let Some(free) = b.free.as_mut()
+                    {
+                        give(free, &mut b.max_free, first, n);
                     }
                     if let Some(span) = span {
                         dropped.push(SettledDrop::Span(span));
@@ -450,13 +619,17 @@ impl State {
             for s in slot..slot + slots {
                 self.taken[s as usize] = true;
                 if let Some(e) = shadows.get_mut(s as usize) {
-                    *e = Some(shadow.clone());
+                    *e = Some(ShadowSlot {
+                        shadow: shadow.clone(),
+                        large,
+                    });
                 }
             }
             crate::descriptor::stage::changed(start, start + u64::from(slots) * LARGE);
         }
         let free = large.then(|| BTreeMap::from([(0, UNITS)]));
-        self.buffers.insert(slot, Buffer { resource, slots, free, sparse });
+        let max_free = if large { UNITS } else { 0 };
+        self.buffers.insert(slot, Buffer { resource, slots, free, max_free, sparse });
         if large {
             self.large_made += 1;
             add(LARGE_MADE, 1);
@@ -479,8 +652,11 @@ impl State {
         let n = (len / UNIT) as u32;
         let mut found = None;
         for (&slot, b) in &mut self.buffers {
+            if b.max_free < n {
+                continue;
+            }
             let Some(free) = b.free.as_mut() else { continue };
-            if let Some(first) = take_units(free, n) {
+            if let Some(first) = take_units(free, &mut b.max_free, n) {
                 found = Some((slot, first));
                 break;
             }
@@ -489,8 +665,9 @@ impl State {
             Some(found) => found,
             None => {
                 let slot = self.new_buffer(1, LARGE, true)?;
-                let free = self.buffers.get_mut(&slot)?.free.as_mut()?;
-                (slot, take_units(free, n)?)
+                let b = self.buffers.get_mut(&slot)?;
+                let free = b.free.as_mut()?;
+                (slot, take_units(free, &mut b.max_free, n)?)
             }
         };
         let offset = u64::from(first) * UNIT;
@@ -500,7 +677,7 @@ impl State {
                 Some(span) => Some(span),
                 None => {
                     if let Some(free) = b.free.as_mut() {
-                        give(free, first, n);
+                        give(free, &mut b.max_free, first, n);
                     }
                     add(NO_BUFFER, 1);
                     return None;
@@ -526,9 +703,7 @@ impl State {
                 }
             }
         }
-        if self.by_object.get(&p.object) == Some(&address) {
-            self.by_object.remove(&p.object);
-        }
+        by_object_remove_if(&mut self.by_object, &OBJECT_FILTER, p.object, Some(address));
         let started = crate::host::submissions().0;
         let own = self.buffers.get(&p.slot).is_some_and(|b| b.free.is_none());
         let rest = if own { Rest::Own(p.slot) } else { Rest::Units(p.slot, (p.offset / UNIT) as u32, (p.len / UNIT) as u32, p.span) };
@@ -624,18 +799,34 @@ fn upload(len: u64) -> Option<Cut> {
     Some(cut)
 }
 
-/// `n` units from the first free run that has them.
-fn take_units(free: &mut BTreeMap<u32, u32>, n: u32) -> Option<u32> {
-    let (&first, &len) = free.iter().find(|&(_, &len)| len >= n)?;
+/// `n` units from the first free run that has them, tightening `max_free` to
+/// the exact maximum run length when no run fits `n`.
+fn take_units(free: &mut BTreeMap<u32, u32>, max_free: &mut u32, n: u32) -> Option<u32> {
+    let mut seen_max = 0u32;
+    let mut found = None;
+    for (&first, &len) in free.iter() {
+        if len >= n {
+            found = Some((first, len));
+            break;
+        }
+        seen_max = seen_max.max(len);
+    }
+    let Some((first, len)) = found else {
+        *max_free = seen_max;
+        return None;
+    };
     free.remove(&first);
     if len > n {
         free.insert(first + n, len - n);
+    }
+    if free.is_empty() {
+        *max_free = 0;
     }
     Some(first)
 }
 
 /// Units `[first, first + n)` free again, joined with their neighbours.
-fn give(free: &mut BTreeMap<u32, u32>, mut first: u32, mut n: u32) {
+fn give(free: &mut BTreeMap<u32, u32>, max_free: &mut u32, mut first: u32, mut n: u32) {
     if let Some((&a, &len)) = free.range(..first).next_back()
         && a + len == first
     {
@@ -648,6 +839,7 @@ fn give(free: &mut BTreeMap<u32, u32>, mut first: u32, mut n: u32) {
         n += len;
     }
     free.insert(first, n);
+    *max_free = (*max_free).max(n);
 }
 
 static SAID_SLOTS: std::sync::Once = std::sync::Once::new();
@@ -672,7 +864,8 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
     if !crate::pager::in_arena(system, len.max(1)) {
         // The object was made before, over memory in the arena, and not
         // ended since: that piece is not its any more.
-        if let Some(s) = state().as_mut()
+        if OBJECT_FILTER.may_contain(object)
+            && let Some(s) = state().as_mut()
             && let Some(old) = s.by_object.get(&object).copied()
         {
             s.release(old);
@@ -742,7 +935,7 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
         for part in system / REACH..=(system + len.max(1) - 1) / REACH {
             s.by_system.entry(part).or_default().push(address);
         }
-        s.by_object.insert(object, address);
+        by_object_publish(&mut s.by_object, &OBJECT_FILTER, object, address);
         (address, id)
     };
     if !settled_drop.is_empty() {
@@ -773,6 +966,12 @@ pub fn unmade(address: u64) {
 /// piece's address: the compute graph's).
 pub fn ended(object: usize, system: usize) {
     if RANGE[1].load(Relaxed) == 0 {
+        return;
+    }
+    if !OBJECT_FILTER.may_contain(object) {
+        if crate::pager::in_arena(system, 1) {
+            add(ENDED_NO_PIECE, 1);
+        }
         return;
     }
     let mut g = state();
@@ -936,7 +1135,31 @@ pub(crate) fn answer(address: u64) -> Option<Arc<Shadow>> {
     if !holds(address, 1) {
         return None;
     }
-    let shadow = SHADOWS.read().unwrap_or_else(|e| e.into_inner()).get(slot_of(address) as usize)?.clone();
+    let slot = slot_of(address) as usize;
+    let epoch = SHADOWS_EPOCH.load(Ordering::Acquire);
+    let cached = LOCAL_SHADOWS
+        .try_with(|cell| cell.try_borrow_mut().ok()?.get_or_reset(epoch, slot))
+        .ok()
+        .flatten();
+    let shadow = match cached {
+        Some(shadow) => shadow,
+        None => {
+            let entry = SHADOWS
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(slot)
+                .and_then(|s| s.as_ref())
+                .cloned()?;
+            if entry.large && SHADOWS_EPOCH.load(Ordering::Acquire) == epoch {
+                let _ = LOCAL_SHADOWS.try_with(|cell| {
+                    if let Ok(mut local) = cell.try_borrow_mut() {
+                        local.store(epoch, slot, &entry.shadow);
+                    }
+                });
+            }
+            entry.shadow
+        }
+    };
     #[cfg(feature = "diagnostics")]
     {
         ANSWERED.note(std::panic::Location::caller(), 1);
@@ -947,7 +1170,7 @@ pub(crate) fn answer(address: u64) -> Option<Arc<Shadow>> {
             p.bound = true;
         }
     }
-    shadow
+    Some(shadow)
 }
 
 /// Diagnostics: an address of the arena reached the card with no piece
@@ -1119,6 +1342,10 @@ pub(crate) fn ours(at: usize, len: usize, kind: Ours) {
 /// counted and the piece's address given.
 pub fn alias_source(object: usize, size: u64) -> Option<u64> {
     if RANGE[1].load(Relaxed) == 0 {
+        return None;
+    }
+    if !OBJECT_FILTER.may_contain(object) {
+        add(ALIAS_NO_PIECE, 1);
         return None;
     }
     let g = state();
@@ -1548,5 +1775,277 @@ pub(crate) fn report(frames: f64) {
         for line in std::mem::take(&mut *OVER_NAMED.lock().unwrap_or_else(|e| e.into_inner())).iter() {
             tracing::debug!("  pieces, a buffer object made over bytes of a live piece: {line}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn object_filter_tracks_inserts_collisions_and_removals() {
+        let filter = ObjectFilter::new();
+        let keys: Vec<usize> = (0..2_000usize).map(|i| 0x1_0000_0000 + i * 0x40).collect();
+
+        for &k in &keys {
+            filter.inc(k);
+            assert!(filter.may_contain(k));
+        }
+
+        // Find two distinct keys that collide in the same bucket and verify
+        // removing one does not clear the other.
+        let k0 = keys[0];
+        let b0 = ObjectFilter::bucket(k0);
+        let collider = (1..1_000_000usize)
+            .map(|i| 0x2_0000_0000 + i * 0x40)
+            .find(|&k| ObjectFilter::bucket(k) == b0)
+            .expect("pigeonhole guarantees a colliding key");
+        filter.inc(collider);
+        filter.dec(k0);
+        assert!(filter.may_contain(collider));
+        filter.dec(collider);
+        filter.inc(k0);
+
+        for &k in &keys {
+            assert!(filter.may_contain(k));
+            filter.dec(k);
+        }
+        assert!(filter.counts.iter().all(|c| c.load(Ordering::Acquire) == 0));
+    }
+
+    #[test]
+    fn by_object_publish_and_remove_maintain_filter_ordering_under_concurrency() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+        let map = Arc::new(Mutex::new(crate::host::FastMap::<usize, u64>::default()));
+        let filter = Arc::new(ObjectFilter::new());
+
+        // 1. Replace-in-place keeps bucket count balanced, mismatched address
+        //    leaves the entry and filter intact, and colliding removals never
+        //    drop a live key's bucket to 0.
+        let k0 = 0x1_0000_0040usize;
+        let b0 = ObjectFilter::bucket(k0);
+        let collider = (1..1_000_000usize)
+            .map(|i| 0x4_0000_0000 + i * 0x40)
+            .find(|&c| c != k0 && ObjectFilter::bucket(c) == b0)
+            .expect("pigeonhole guarantees bucket collision");
+
+        {
+            let mut m = map.lock().unwrap();
+            by_object_publish(&mut m, &filter, k0, 0x100);
+            by_object_publish(&mut m, &filter, k0, 0x200);
+            by_object_publish(&mut m, &filter, collider, 0x300);
+            assert!(!by_object_remove_if(&mut m, &filter, k0, Some(0x100)));
+            assert!(filter.may_contain(k0));
+            assert!(by_object_remove_if(&mut m, &filter, collider, Some(0x300)));
+            assert!(filter.may_contain(k0));
+            assert!(by_object_remove_if(&mut m, &filter, k0, Some(0x200)));
+            assert!(!filter.may_contain(k0));
+        }
+
+        // 2. Concurrent first-time `by_object_publish` on fresh zero buckets
+        //    vs. a map-observer thread: whenever a key is present in `map`,
+        //    `filter.may_contain(key)` must already be true.
+        let mut used = vec![false; OBJECT_FILTER_BUCKETS];
+        let mut keys = Vec::with_capacity(1_500);
+        let mut cand = 0x9_0000_0000usize;
+        while keys.len() < 1_500 {
+            let b = ObjectFilter::bucket(cand);
+            if !used[b] {
+                used[b] = true;
+                keys.push(cand);
+            }
+            cand += 0x80;
+        }
+        let inflight = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let start = Arc::new(std::sync::Barrier::new(2));
+
+        let observer = {
+            let map = Arc::clone(&map);
+            let filter = Arc::clone(&filter);
+            let inflight = Arc::clone(&inflight);
+            let stop = Arc::clone(&stop);
+            let start = Arc::clone(&start);
+            std::thread::spawn(move || {
+                start.wait();
+                let mut seen = 0u64;
+                while !stop.load(Ordering::Acquire) || seen == 0 {
+                    let k = inflight.load(Ordering::Acquire);
+                    if k == 0 {
+                        std::thread::yield_now();
+                        continue;
+                    }
+                    if map.lock().unwrap().contains_key(&k) {
+                        assert!(filter.may_contain(k), "key {k:#x} visible in by_object while filter reported 0");
+                        seen += 1;
+                    }
+                }
+                seen
+            })
+        };
+
+        start.wait();
+        for (idx, &k) in keys.iter().enumerate() {
+            assert!(!filter.may_contain(k));
+            inflight.store(k, Ordering::Release);
+            by_object_publish(&mut map.lock().unwrap(), &filter, k, 0x10_0000 + idx as u64);
+            if idx % 128 == 0 {
+                std::thread::yield_now();
+            }
+        }
+        stop.store(true, Ordering::Release);
+        assert!(observer.join().unwrap() > 0);
+
+        {
+            let mut m = map.lock().unwrap();
+            for &k in &keys {
+                assert!(filter.may_contain(k));
+                assert!(by_object_remove_if(&mut m, &filter, k, None));
+            }
+            assert!(m.is_empty());
+        }
+        assert!(filter.counts.iter().all(|c| c.load(Ordering::Acquire) == 0));
+    }
+
+    #[test]
+    fn local_shadows_epoch_mismatch_clears_stale_slots() {
+        let mut local: LocalShadows<u32> = LocalShadows::new();
+        let live = Arc::new(42u32);
+        local.store(1, 2, &live);
+        assert_eq!(local.get_or_reset(1, 2).as_deref(), Some(&42));
+        assert!(local.get_or_reset(2, 2).is_none());
+        assert!(local.slots.is_empty());
+        assert_eq!(local.epoch, 2);
+    }
+
+    #[test]
+    fn local_shadows_idle_worker_does_not_pin_dropped_epoch_shadow() {
+        use std::sync::Barrier;
+
+        struct DropWatch(Arc<AtomicBool>);
+        impl Drop for DropWatch {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+
+        let dropped = Arc::new(AtomicBool::new(false));
+        let global_slot = Arc::new(Mutex::new(Some(Arc::new(DropWatch(Arc::clone(&dropped))))));
+        let cached_ready = Arc::new(Barrier::new(2));
+        let allow_exit = Arc::new(Barrier::new(2));
+
+        let worker = {
+            let global_slot = Arc::clone(&global_slot);
+            let cached_ready = Arc::clone(&cached_ready);
+            let allow_exit = Arc::clone(&allow_exit);
+            std::thread::spawn(move || {
+                let mut local: LocalShadows<DropWatch> = LocalShadows::new();
+                {
+                    let guard = global_slot.lock().unwrap();
+                    let s = guard.as_ref().unwrap();
+                    local.store(1, 0, s);
+                    assert!(local.get_or_reset(1, 0).is_some());
+                }
+                // Signal main thread that slot 0 is cached in this worker's TLS,
+                // then remain idle with `local` still alive (no further lookup).
+                cached_ready.wait();
+                allow_exit.wait();
+                // Even within the same epoch, upgrading the Weak returns None once
+                // the global strong Arc was dropped.
+                assert!(local.get_or_reset(1, 0).is_none());
+            })
+        };
+
+        cached_ready.wait();
+        assert!(!dropped.load(Ordering::Acquire));
+
+        // Simulate `open()` replacing/dropping the global `SHADOWS` table while
+        // the worker thread stays idle and never calls `answer()` again.
+        *global_slot.lock().unwrap() = None;
+        assert!(
+            dropped.load(Ordering::Acquire),
+            "idle worker's LocalShadows pinned dropped epoch shadow"
+        );
+
+        allow_exit.wait();
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn take_units_and_give_preserve_first_fit_and_max_free_bound() {
+        let mut free: BTreeMap<u32, u32> = BTreeMap::from([(0, 1024)]);
+        let mut ref_free: BTreeMap<u32, u32> = free.clone();
+        let mut max_free = 1024u32;
+        let mut live: Vec<(u32, u32)> = Vec::new();
+
+        let ref_take = |map: &mut BTreeMap<u32, u32>, n: u32| -> Option<u32> {
+            let (&first, &len) = map.iter().find(|&(_, &len)| len >= n)?;
+            map.remove(&first);
+            if len > n {
+                map.insert(first + n, len - n);
+            }
+            Some(first)
+        };
+        let ref_give = |map: &mut BTreeMap<u32, u32>, mut first: u32, mut n: u32| {
+            if let Some((&a, &len)) = map.range(..first).next_back()
+                && a + len == first
+            {
+                map.remove(&a);
+                first = a;
+                n += len;
+            }
+            if let Some(&len) = map.get(&(first + n)) {
+                map.remove(&(first + n));
+                n += len;
+            }
+            map.insert(first, n);
+        };
+
+        let mut rng = 0x9e37_79b9u32;
+        let mut next = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 17;
+            rng ^= rng << 5;
+            rng
+        };
+
+        for _ in 0..2_000 {
+            if !live.is_empty() && next() % 3 == 0 {
+                let idx = (next() as usize) % live.len();
+                let (first, n) = live.swap_remove(idx);
+                give(&mut free, &mut max_free, first, n);
+                ref_give(&mut ref_free, first, n);
+            } else {
+                let n = 1 + (next() % 96);
+                let got = if max_free < n {
+                    None
+                } else {
+                    take_units(&mut free, &mut max_free, n)
+                };
+                let expected = ref_take(&mut ref_free, n);
+                assert_eq!(got, expected);
+                if let Some(first) = got {
+                    live.push((first, n));
+                } else {
+                    // On failure, `max_free` must have been tightened to exact max run (or already < n).
+                    let true_max = free.values().copied().max().unwrap_or(0);
+                    assert!(max_free >= true_max && max_free < n);
+                }
+            }
+            assert_eq!(free, ref_free);
+            let true_max = free.values().copied().max().unwrap_or(0);
+            assert!(max_free >= true_max, "max_free {max_free} fell below true_max {true_max}");
+        }
+
+        // Fill completely -> `max_free` drops to 0 immediately.
+        for (first, n) in live.drain(..) {
+            give(&mut free, &mut max_free, first, n);
+        }
+        assert_eq!(free, BTreeMap::from([(0, 1024)]));
+        assert_eq!(take_units(&mut free, &mut max_free, 1024), Some(0));
+        assert!(free.is_empty());
+        assert_eq!(max_free, 0);
     }
 }
