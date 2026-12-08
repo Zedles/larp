@@ -14245,47 +14245,151 @@ fn unfinished_flights() {
 /// fault report or breadcrumbs on (`VKD3D_CONFIG=fault`, `breadcrumbs`) a
 /// removed device's fences stay where they were (its `command.c`,
 /// `d3d12_device_removed_unblocks_fences`), so the wait would never end.
+/// Maximum time [`wait_card`] waits for a GPU fence before treating it as a
+/// hung card or unsignaled fence and ending the run with diagnostics.
+const CARD_WAIT_TIMEOUT_SECS: u32 = 60;
+
+#[derive(Debug, PartialEq, Eq)]
+enum CardWaitOutcome {
+    Signaled,
+    DeviceRemoved,
+    TimedOut,
+}
+
+/// Polls `wait_slice` in bounded 1-second slices (up to `max_slices`), checking
+/// `is_device_removed` after each timed-out slice so a removed or hung GPU
+/// never deadlocks a release build in `WaitForSingleObject(..., INFINITE)`.
+fn wait_card_bounded(
+    max_slices: u32,
+    mut wait_slice: impl FnMut(u32) -> bool,
+    mut is_device_removed: impl FnMut() -> bool,
+) -> CardWaitOutcome {
+    for slice in 0..max_slices {
+        if wait_slice(slice) {
+            return CardWaitOutcome::Signaled;
+        }
+        if is_device_removed() {
+            return CardWaitOutcome::DeviceRemoved;
+        }
+    }
+    CardWaitOutcome::TimedOut
+}
+
 #[cfg(feature = "diagnostics")]
 fn wait_long(event: HANDLE, what: &str) {
-    loop {
-        // SAFETY: an event of ours.
-        if unsafe { WaitForSingleObject(event, 1000) } != windows::Win32::Foundation::WAIT_TIMEOUT {
-            return;
-        }
-        // SAFETY: a plain query.
-        if let Some(host) = host()
-            && unsafe { host.device.GetDeviceRemovedReason() }.is_err()
-        {
+    match wait_card_bounded(
+        CARD_WAIT_TIMEOUT_SECS,
+        |_| unsafe { WaitForSingleObject(event, 1_000) } != windows::Win32::Foundation::WAIT_TIMEOUT,
+        || host().is_some_and(|h| unsafe { h.device.GetDeviceRemovedReason() }.is_err()),
+    ) {
+        CardWaitOutcome::Signaled => {}
+        CardWaitOutcome::DeviceRemoved => {
             fail(format_args!("host GPU device removed while {what} waited for the card"));
+        }
+        CardWaitOutcome::TimedOut => {
+            unfinished_flights();
+            fail(format_args!(
+                "card wait timed out after {CARD_WAIT_TIMEOUT_SECS} s while {what} waited for the card"
+            ));
         }
     }
 }
 
-/// Waits for `event`, which the card sets at a fence value. With the
-/// debugging aids, a wait of more than 10 s is said (once per wait, and
-/// again when it ends): a title that stops making frames with no other
-/// line then shows whether the card is what it waits for (a shader that
-/// does not end, a fence nothing signals) or not; a removed device found
-/// after that ends the run ([`wait_long`]).
+/// Waits for `event`, which the card sets at a fence value. Polls in 1-second
+/// slices (up to [`CARD_WAIT_TIMEOUT_SECS`]) so both release and diagnostics
+/// builds detect GPU device removal promptly and never hang indefinitely on
+/// `INFINITE`. A wait longer than 10 s is logged once when reached and again
+/// if it eventually completes.
 fn wait_card(event: HANDLE, what: &'static str) {
     let _noted = crate::stall::doing(crate::stall::Doing::CardWait, 0);
-    #[cfg(feature = "diagnostics")]
-    {
-        let started = std::time::Instant::now();
-        // SAFETY: an event of ours.
-        if unsafe { WaitForSingleObject(event, 10_000) } != windows::Win32::Foundation::WAIT_TIMEOUT {
-            return;
+    let started = std::time::Instant::now();
+    let mut warned = false;
+    let outcome = wait_card_bounded(
+        CARD_WAIT_TIMEOUT_SECS,
+        |slice| {
+            // SAFETY: an event of ours.
+            if unsafe { WaitForSingleObject(event, 1_000) } != windows::Win32::Foundation::WAIT_TIMEOUT {
+                return true;
+            }
+            if slice == 9 && !warned {
+                warned = true;
+                tracing::warn!(what, "card wait: not ended after 10 s");
+                #[cfg(feature = "diagnostics")]
+                unfinished_flights();
+            }
+            false
+        },
+        || {
+            // SAFETY: a plain query.
+            host().is_some_and(|h| unsafe { h.device.GetDeviceRemovedReason() }.is_err())
+        },
+    );
+    match outcome {
+        CardWaitOutcome::Signaled => {
+            if warned {
+                tracing::warn!(what, ms = started.elapsed().as_millis() as u64, "card wait: ended after all");
+            }
         }
-        tracing::warn!(what, "card wait: not ended after 10 s");
-        unfinished_flights();
-        wait_long(event, what);
-        tracing::warn!(what, ms = started.elapsed().as_millis() as u64, "card wait: ended after all");
+        CardWaitOutcome::DeviceRemoved => {
+            fail(format_args!("host GPU device removed while {what} waited for the card"));
+        }
+        CardWaitOutcome::TimedOut => {
+            #[cfg(feature = "diagnostics")]
+            unfinished_flights();
+            fail(format_args!(
+                "card wait timed out after {CARD_WAIT_TIMEOUT_SECS} s while {what} waited for the card"
+            ));
+        }
     }
-    #[cfg(not(feature = "diagnostics"))]
-    {
-        let _ = what;
-        // SAFETY: an event of ours.
-        unsafe { WaitForSingleObject(event, INFINITE) };
+}
+
+#[cfg(test)]
+mod card_wait_tests {
+    use super::{CardWaitOutcome, wait_card_bounded};
+
+    #[test]
+    fn signals_without_checking_device_removal() {
+        let mut removed_checks = 0;
+        let out = wait_card_bounded(
+            60,
+            |_| true,
+            || {
+                removed_checks += 1;
+                false
+            },
+        );
+        assert_eq!(out, CardWaitOutcome::Signaled);
+        assert_eq!(removed_checks, 0);
+    }
+
+    #[test]
+    fn stops_promptly_when_device_is_removed() {
+        let slices = std::cell::Cell::new(0u32);
+        let out = wait_card_bounded(
+            60,
+            |_| {
+                slices.set(slices.get() + 1);
+                false
+            },
+            || slices.get() >= 3,
+        );
+        assert_eq!(out, CardWaitOutcome::DeviceRemoved);
+        assert_eq!(slices.get(), 3);
+    }
+
+    #[test]
+    fn times_out_after_bounded_slices_instead_of_hanging() {
+        let mut slices = 0;
+        let out = wait_card_bounded(
+            5,
+            |_| {
+                slices += 1;
+                false
+            },
+            || false,
+        );
+        assert_eq!(out, CardWaitOutcome::TimedOut);
+        assert_eq!(slices, 5);
     }
 }
 
