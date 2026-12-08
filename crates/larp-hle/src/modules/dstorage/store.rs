@@ -1,6 +1,6 @@
-//! The decoded-result store: the bytes a BCPack request with a file source
-//! decoded to, kept across runs so that the same request again is a read
-//! of the store and a copy, with no inflate and no BCPack decode.
+//! The decoded-result store: the bytes a BCPack or zlib request with a file
+//! source decoded to, kept across runs so that the same request again is a
+//! read of the store and a copy, with no inflate and no BCPack decode.
 //!
 //! An entry is keyed by what decides its bytes: the file as the title
 //! opened it (its path, size and modification time), the source offset and
@@ -537,18 +537,26 @@ impl Key {
     }
 }
 
+/// Whether a request of `options` decodes (zlib, BCPack or both), and so
+/// is one the store serves and keeps; a plain copy is not.
+fn decodes(options: u64) -> bool {
+    options & (BCPACK | ZLIB) != 0
+}
+
 /// A request the store could serve or keep.
 pub(crate) struct Wanted<'a> {
     key: Key,
     file: &'a FileId,
 }
 
-/// The store's interest in a request: a BCPack request (with or without
-/// zlib) from a file the store can tell apart, while the store is open.
-/// zlib alone is not stored: its inflate is a small part of the requests'
-/// time, and a hit would read more bytes than the source it saves.
+/// The store's interest in a request: a BCPack or zlib request (or both)
+/// from a file the store can tell apart, while the store is open. zlib alone
+/// is stored too: on a 6-core laptop the title asked for ~74,000 zlib
+/// requests a minute, most of them again, and their inflate took a core of
+/// its own beside a CPU the title's recording already filled; a hit reads
+/// more bytes than the source, from the same NVMe drive.
 pub(crate) fn wanted<'a>(request: &Request, file: Option<&'a FileId>) -> Option<Wanted<'a>> {
-    if request.options & BCPACK == 0 {
+    if !decodes(request.options) {
         return None;
     }
     match STATE.load(Acquire) {
@@ -800,7 +808,7 @@ pub(crate) fn report() {
     };
     let mb = |b: u64| b as f64 / 1e6;
     tracing::debug!(
-        "dstorage store ({state}): BCPack requests served {} ({:.1} MB), not found {}, bad entries {}, \
+        "dstorage store ({state}): BCPack and zlib requests served {} ({:.1} MB), not found {}, bad entries {}, \
          not looked up: memory source {}, store not read yet {}, file not known {}; stored {} ({:.1} MB), \
          already stored {}, not stored: writer's queue full {}, over the cap {}; in the store {} entries, \
          {:.2} GB; checked {}, different {}",
@@ -892,6 +900,15 @@ mod tests {
             path: file.path.clone(),
             bytes: Kept(payload),
         }
+    }
+
+    #[test]
+    fn zlib_alone_bcpack_and_both_are_stored_a_plain_copy_is_not() {
+        assert!(decodes(ZLIB));
+        assert!(decodes(BCPACK));
+        assert!(decodes(ZLIB | BCPACK));
+        assert!(!decodes(0));
+        assert!(!decodes(MEMORY_SOURCE));
     }
 
     #[test]
