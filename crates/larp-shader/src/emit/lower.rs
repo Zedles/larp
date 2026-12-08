@@ -63,6 +63,10 @@ pub(crate) struct Lowered {
     pub(super) typed_buffer_accesses: Vec<(String, [i64; 2], Option<i64>)>,
     #[cfg(test)]
     pub(super) table_lshr5: usize,
+    #[cfg(test)]
+    pub(super) entry_base_lshr5: usize,
+    #[cfg(test)]
+    pub(super) shared_base_offsets: Vec<u32>,
     /// Bit n: immediate sampler n is used for comparisons.
     pub cmp_samplers: u64,
     pub root_cbvs: Vec<u8>,
@@ -3827,7 +3831,33 @@ impl<'a> Lower<'a> {
             .map(|(name, props, mask)| (name.to_owned(), props, mask))
             .collect();
         #[cfg(test)]
-        let table_lshr5 = self.s.m.bin_const_count(Bin::LShr, 5);
+        let (table_lshr5, entry_base_lshr5, shared_base_offsets) = {
+            // Run the exact module optimisation pass that `finish()` executes so the
+            // stats below inspect the post-optimisation IR (`finish()` re-running on an
+            // already-optimised module is idempotent).
+            let passes = super::shader_opt() & super::bitcode::opt::MODULE;
+            if passes != 0 {
+                self.s.m.optimise(passes);
+            }
+            let table_handle = self
+                .s
+                .root_srvs
+                .iter()
+                .find(|r| r.0 == super::shader::SLOT_TABLES)
+                .map(|&(_, h)| h);
+            let lshr5 = self.s.m.bin_const_count(Bin::LShr, 5);
+            let (entry_lshr, offs) = self.table_byte_bases.values().fold(
+                (0usize, Vec::new()),
+                |(acc_lshr, mut acc_offs), &base_byte| {
+                    let (lshr, o) = self.s.m.entry_table_base_stats(base_byte, table_handle);
+                    acc_offs.extend(o);
+                    acc_offs.sort_unstable();
+                    acc_offs.dedup();
+                    (acc_lshr + lshr, acc_offs)
+                },
+            );
+            (lshr5, entry_lshr, offs)
+        };
         let dxil = {
             let _zone = larp_tracy::zone!("shader: write DXIL");
             self.s.finish()
@@ -3837,6 +3867,10 @@ impl<'a> Lower<'a> {
             typed_buffer_accesses,
             #[cfg(test)]
             table_lshr5,
+            #[cfg(test)]
+            entry_base_lshr5,
+            #[cfg(test)]
+            shared_base_offsets,
             wave_size,
             cmp_samplers,
             root_cbvs,
@@ -10054,6 +10088,10 @@ impl<'a> Lower<'a> {
             Some(root @ (RootType::Table | RootType::ResourceHeap | RootType::SamplerHeap)) => root,
             _ => return Err("a descriptor outside the heaps"),
         };
+        // Fast path relies on the host no-wrap invariant `user_data <= u32::MAX - 0x0100_0000`
+        // (debug-asserted in `larp-gpu::draw`: staged table lists in `stage_lists` stay `< 32 MiB`
+        // within a 4 MiB scratch chunk, and title-heap fallback offsets in `user_value` stay
+        // `< 64 MiB`), so `user_data + total` cannot wrap 32 bits for `total <= 16 MiB`.
         if root == RootType::Table
             && !sampler
             && a.dynamic.is_none()
@@ -16014,17 +16052,30 @@ mod table_preshift_tests {
         assert!(!static_only.dxil.is_empty());
         assert!(!with_unaligned.dxil.is_empty());
         assert!(!with_dyn.dxil.is_empty());
-        // Two static 32-byte-aligned table slots share 1 entry-block `LShr(_, 5)`,
-        // whereas unaligned (`total = 16`) and dynamic slots keep their wrapping `LShr(_, 5)` ops.
+        // Two static 32-byte-aligned table slots share 1 entry-block `base_byte` (`LShr(_, 5)` + `Shl(_, 2)`),
+        // whereas unaligned (`total = 16`) and dynamic slots keep their own wrapping `LShr(_, 5)` ops.
+        assert_eq!(
+            static_only.entry_base_lshr5, 1,
+            "entry block must emit exactly one LShr 5 feeding the hoisted table base_byte"
+        );
+        assert_eq!(
+            static_only.shared_base_offsets,
+            vec![4, 8],
+            "both static 32-byte-aligned table slots (32 -> +4, 64 -> +8) must share the single hoisted base_byte"
+        );
         assert_eq!(
             static_only.table_lshr5, 1,
             "two static 32-byte-aligned table slots must share one entry-block LShr 5"
         );
+        assert_eq!(with_unaligned.entry_base_lshr5, 1);
+        assert_eq!(with_unaligned.shared_base_offsets, vec![4, 8]);
         assert!(
             with_unaligned.table_lshr5 > 1,
             "unaligned static table offset (total = 16) must fall back to wrapping LShr 5 (got {})",
             with_unaligned.table_lshr5
         );
+        assert_eq!(with_dyn.entry_base_lshr5, 1);
+        assert_eq!(with_dyn.shared_base_offsets, vec![4, 8]);
         assert!(
             with_dyn.table_lshr5 > 1,
             "dynamic table slot must retain its own exact wrapping LShr 5 (got {})",
