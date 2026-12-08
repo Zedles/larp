@@ -2560,6 +2560,7 @@ pub(crate) fn host() -> Option<&'static Host> {
         Ok(host) => {
             require_shader_caps(&host.device);
             require_ray_queries(&host.device);
+            host.note_rdna4();
             Some(host)
         }
         Err(e) => {
@@ -17989,6 +17990,20 @@ impl Host {
             .as_ref()
             .and_then(|a| unsafe { a.GetDesc1() }.ok())
             .is_some_and(|d| d.VendorId == 0x1002)
+    }
+
+    /// Whether the host is AMD RDNA4 (gfx12), told to the switches that default on
+    /// there only, before the first translation or submission: behind [`Host::is_amd`],
+    /// by device ID ([`crate::perf_flags::is_rdna4_adapter`]), and not under Wine
+    /// (vkd3d-proton compiles the DXIL differently). NVIDIA and every other host keep
+    /// what they had.
+    fn note_rdna4(&self) {
+        // SAFETY: the live adapter fills a descriptor with value fields.
+        let device_id = self.adapter.as_ref().and_then(|a| unsafe { a.GetDesc1() }.ok()).map_or(0, |d| d.DeviceId);
+        let rdna4 = crate::perf_flags::is_rdna4_adapter(self.is_amd(), device_id) && !on_wine();
+        crate::perf_flags::set_rdna4(rdna4);
+        larp_shader::emit::set_host_rdna4(rdna4);
+        tracing::info!(rdna4, device_id, "host device: RDNA4");
     }
 
     /// Whether the host GPU adapter is a discrete NVIDIA GPU (`VendorId == 0x10de`).

@@ -182,6 +182,11 @@ pub fn run(
     if let Some(n) = host_max_wave_from_env(std::env::var("LARP_HOST_MAX_WAVE").ok().as_deref()) {
         larp_shader::emit::set_host_max_wave(n);
     }
+    // `LARP_RDNA4=1`: target an RDNA4 host offline; otherwise the general lowering. Pinned,
+    // so a host device made later in this run (`Host::note_rdna4`) cannot switch the target
+    // partway through. In game the runtime decides by its adapter alone; this switch is
+    // read here only.
+    larp_shader::emit::pin_host_rdna4(std::env::var("LARP_RDNA4").is_ok_and(|v| v.trim() == "1"));
     let dll = validate.then(Validator::default_path).flatten();
     if validate {
         Validator::load(dll.as_deref()).map_err(anyhow::Error::msg)?;

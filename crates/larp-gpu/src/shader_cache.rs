@@ -83,6 +83,8 @@ fn build() -> &'static [u8; 32] {
             u8::from(larp_shader::emit::loop_exit()),
             u8::from(larp_shader::emit::join_edges()),
         ]);
+        // And whether it is RDNA4 (`LARP_RDNA4_*` forms default on there).
+        hash.update(&[u8::from(crate::perf_flags::is_rdna4())]);
         // So are the switches a translation reads: without them here a
         // run with a translator switch set is served the translations an
         // earlier run of the same executable cached with the switch unset.

@@ -2334,6 +2334,89 @@ fn lane_constant_masks(st: &Structured) -> bool {
     false
 }
 
+/// Whether the host GPU is AMD RDNA4 (gfx12) outside Wine ([`HOST_RDNA4_ON`]), see
+/// [`set_host_rdna4`], and whether an offline target fixed it ([`HOST_RDNA4_PINNED`]),
+/// see [`pin_host_rdna4`].
+static HOST_RDNA4: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+const HOST_RDNA4_ON: u8 = 1;
+const HOST_RDNA4_PINNED: u8 = 2;
+
+/// The [`HOST_RDNA4`] state after the runtime reports its adapter (`on`): `None`, no
+/// change, once an offline target is pinned.
+fn host_rdna4_reported(state: u8, on: bool) -> Option<u8> {
+    (state & HOST_RDNA4_PINNED == 0).then_some(if on { HOST_RDNA4_ON } else { 0 })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: [`host_is_rdna4`] as if the host were RDNA4 (`Some(true)`)
+    /// or not, whatever [`set_host_rdna4`] said.
+    pub(super) static TEST_HOST_RDNA4: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// For tests on this thread: the `LARP_RDNA4_*` switches as if set (`Some(Some(on))`)
+    /// or unset (`Some(None)`), whatever the environment says.
+    pub(super) static TEST_SWITCHES: std::cell::RefCell<Vec<(&'static str, Option<bool>)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Tells the translator whether the host GPU is AMD RDNA4 (gfx12, by device ID) and not
+/// under Wine: the `LARP_RDNA4_*` forms default on there only. NVIDIA, Intel, RDNA2/3 and
+/// vkd3d-proton hosts keep the translation they had. Ignored once [`pin_host_rdna4`]
+/// fixed an offline target.
+pub fn set_host_rdna4(on: bool) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let _ = HOST_RDNA4.fetch_update(Relaxed, Relaxed, |s| host_rdna4_reported(s, on));
+}
+
+/// Fixes the target of an offline translation (`larp translate`, `LARP_RDNA4`): a host
+/// device made later in the same process ([`set_host_rdna4`]) does not change it.
+pub fn pin_host_rdna4(on: bool) {
+    let on = if on { HOST_RDNA4_ON } else { 0 };
+    HOST_RDNA4.store(on | HOST_RDNA4_PINNED, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether [`set_host_rdna4`] or [`pin_host_rdna4`] said the host GPU is RDNA4.
+pub fn host_is_rdna4() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_HOST_RDNA4.with(std::cell::Cell::get) {
+        return on;
+    }
+    HOST_RDNA4.load(std::sync::atomic::Ordering::Relaxed) & HOST_RDNA4_ON != 0
+}
+
+/// `0|1` of a switch's value (trimmed); anything else is unset.
+pub(super) fn parse_switch(v: Option<&str>) -> Option<bool> {
+    match v.map(str::trim) {
+        Some("1") => Some(true),
+        Some("0") => Some(false),
+        _ => None,
+    }
+}
+
+/// The switch `var`, read once: the lowering asks per instruction, where an environment
+/// lookup would be most of a small shader's translation time.
+fn switch(cell: &'static std::sync::OnceLock<Option<bool>>, var: &'static str) -> Option<bool> {
+    #[cfg(test)]
+    if let Some(over) = TEST_SWITCHES.with(|s| s.borrow().iter().find(|(v, _)| *v == var).map(|(_, o)| *o)) {
+        return over;
+    }
+    *cell.get_or_init(|| parse_switch(std::env::var(var).ok().as_deref()))
+}
+
+/// An RDNA4 form's switch: on by default on an RDNA4 host ([`host_is_rdna4`]); `0` turns it
+/// off there. Never on another host, whatever the switch says: the host decides.
+pub(super) fn rdna4_for(is_rdna4: bool, over: Option<bool>) -> bool {
+    is_rdna4 && over != Some(false)
+}
+
+/// RDNA4: f32 to f16 narrowing (`f16_bits`) as `dx.op.legacyF32ToF16` of a value made one
+/// an f16 holds exactly first ([`Lower::f16_exact`]), instead of the integer sequence
+/// (some 50 instructions a conversion, which bloats the packing shaders: one matrix kernel
+/// went from 896 console dwords to 87,481 RDNA4 instructions). `LARP_RDNA4_F16=0` turns it off.
+pub fn rdna4_f16_enabled() -> bool {
+    static S: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    rdna4_for(host_is_rdna4(), switch(&S, "LARP_RDNA4_F16"))
+}
+
 /// The widest wave the host GPU runs (0: not known – no host-specific forms); see
 /// [`set_host_max_wave`].
 static HOST_MAX_WAVE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -5464,6 +5547,55 @@ impl<'a> Lower<'a> {
         self.f16_bits(f, rtz)
     }
 
+    /// `f` (an f32) made a value an f16 holds exactly, as rounding it toward zero (`rtz`)
+    /// or to nearest even gives, so that the host's `f32tof16` has nothing left to round
+    /// (D3D leaves its rounding and overflow to the driver; AMD's and WARP's round toward
+    /// zero, `fptrunc` to `half` included): a normal half's mantissa cut, or rounded, to 10
+    /// bits (`(x + 0xFFF + lsb) & !0x1FFF` on the bits); a denormal half's value a multiple
+    /// of 2^-24 (`trunc` or `round_even(f * 2^24) * 2^-24`, exact; an f32 denormal gives a
+    /// zero of its sign); a finite overflow the largest half, 65504, toward zero, and
+    /// infinity from 65520 to nearest; infinities and NaN as they are.
+    fn f16_exact(&mut self, f: V, rtz: bool) -> V {
+        let c = self.cur;
+        let x = self.as_int(f);
+        let k = |l: &mut Self, v: u32| l.s.m.i32(v);
+        let magnitude = k(self, 0x7FFF_FFFF);
+        let a = self.s.m.bin(c, Bin::And, x, magnitude);
+        let cut = k(self, 0xFFFF_E000);
+        let normal = if rtz {
+            self.s.m.bin(c, Bin::And, x, cut)
+        } else {
+            let (k13, one, half) = (k(self, 13), k(self, 1), k(self, 0xFFF));
+            let lsb = self.s.m.bin(c, Bin::LShr, x, k13);
+            let lsb = self.s.m.bin(c, Bin::And, lsb, one);
+            let up = self.s.m.bin(c, Bin::Add, x, half);
+            let up = self.s.m.bin(c, Bin::Add, up, lsb);
+            self.s.m.bin(c, Bin::And, up, cut)
+        };
+        let up = self.s.m.f32(0x4B80_0000); // 2^24
+        let scaled = self.s.m.bin(c, Bin::Mul, f, up);
+        let whole = self.unary(if rtz { 29 } else { 26 }, scaled); // Round_z, Round_ne
+        let down = self.s.m.f32(0x3380_0000); // 2^-24
+        let den = self.s.m.bin(c, Bin::Mul, whole, down);
+        let den = self.as_int(den);
+        let min_normal = k(self, 0x3880_0000);
+        let small = self.s.m.cmp(c, pred::IULT, a, min_normal);
+        let r = self.s.m.select(c, small, den, normal);
+        let sign_bit = k(self, 0x8000_0000);
+        let sign = self.s.m.bin(c, Bin::And, x, sign_bit);
+        // 65504 toward zero, infinity to nearest.
+        let limit = k(self, if rtz { 0x477F_E000 } else { 0x7F80_0000 });
+        let limit = self.s.m.bin(c, Bin::Or, sign, limit);
+        let infinity = k(self, 0x7F80_0000);
+        let special = self.s.m.cmp(c, pred::IUGE, a, infinity);
+        let big = self.s.m.select(c, special, x, limit);
+        // From here the cut overflows (65536), or the rounding does (65520).
+        let first_over = k(self, if rtz { 0x4780_0000 } else { 0x477F_F000 });
+        let over = self.s.m.cmp(c, pred::IUGE, a, first_over);
+        let r = self.s.m.select(c, over, big, r);
+        self.as_float(r)
+    }
+
     /// `f` as an f16 in the low bits, rounded toward zero (`rtz`) or to nearest even, on
     /// the bits: the host's own conversion rounds as it likes (D3D lets `f32tof16` round
     /// toward zero; NVIDIA's, AMD's and WARP's do). f32 denormals read as zero (they round
@@ -5471,6 +5603,33 @@ impl<'a> Lower<'a> {
     /// zero; a NaN keeps the top of its payload, quieted (as RDNA2 converts).
     fn f16_bits(&mut self, f: V, rtz: bool) -> V {
         let c = self.cur;
+        if rdna4_f16_enabled() {
+            // On the RDNA4 path, the translator rounds the input before emitting
+            // `legacyF32ToF16`, so the host's conversion has nothing left to round (AMD's
+            // and WARP's round toward zero, `fptrunc` to `half` included: 65520 gave 65504,
+            // not infinity). A NaN takes the integer encoding below (its sign, the top of
+            // its payload, quieted), and every result the input's sign.
+            let p = self.f16_exact(f, rtz);
+            let h = self.s.op(c, "legacyF32ToF16", Attr::ReadNone, self.s.t.i32, 130, &[p]);
+            let x = self.as_int(f);
+            let k = |l: &mut Self, v: u32| l.s.m.i32(v);
+            let (k13, k16) = (k(self, 13), k(self, 16));
+            let low15 = k(self, 0x7FFF);
+            let h = self.s.m.bin(c, Bin::And, h, low15);
+            let magnitude = k(self, 0x7FFF_FFFF);
+            let a = self.s.m.bin(c, Bin::And, x, magnitude);
+            let infinity = k(self, 0x7F80_0000);
+            let is_nan = self.s.m.cmp(c, pred::IUGT, a, infinity);
+            let payload = self.s.m.bin(c, Bin::LShr, a, k13);
+            let (low10, quiet) = (k(self, 0x3FF), k(self, 0x7E00));
+            let payload = self.s.m.bin(c, Bin::And, payload, low10);
+            let nan = self.s.m.bin(c, Bin::Or, payload, quiet);
+            let r = self.s.m.select(c, is_nan, nan, h);
+            let t = self.s.m.bin(c, Bin::LShr, x, k16);
+            let m = k(self, 0x8000);
+            let sign = self.s.m.bin(c, Bin::And, t, m);
+            return self.s.m.bin(c, Bin::Or, r, sign);
+        }
         let x = self.as_int(f);
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
         let (k13, k16, k31) = (k(self, 13), k(self, 16), k(self, 31));
@@ -16269,6 +16428,49 @@ mod color_output_tests {
     fn repeated_exports_and_declared_but_disabled_rows() {
         let map = routes(&[0, 1, 2, 3, 4], 0xf0f0f, &[2, 0, 1, 2]);
         assert_eq!(&map[..3], &[Some(1), Some(3), Some(5)]);
+    }
+}
+
+#[cfg(test)]
+mod rdna4_switch_tests {
+    use super::{
+        HOST_RDNA4_ON, HOST_RDNA4_PINNED, TEST_HOST_RDNA4, TEST_SWITCHES, host_rdna4_reported,
+        parse_switch, rdna4_f16_enabled, rdna4_for,
+    };
+
+    /// The runtime's adapter report sets the target until an offline target is pinned; a
+    /// pinned target, RDNA4 or not, stays what `larp translate` said.
+    #[test]
+    fn a_pinned_offline_target_ignores_the_adapter() {
+        assert_eq!(host_rdna4_reported(0, true), Some(HOST_RDNA4_ON));
+        assert_eq!(host_rdna4_reported(HOST_RDNA4_ON, false), Some(0));
+        assert_eq!(host_rdna4_reported(HOST_RDNA4_PINNED, true), None, "general target pinned");
+        let rdna4_pinned = HOST_RDNA4_PINNED | HOST_RDNA4_ON;
+        assert_eq!(host_rdna4_reported(rdna4_pinned, false), None, "RDNA4 target pinned");
+    }
+
+    /// Off unless the host is RDNA4; `0` turns it off there; `1` cannot turn it on elsewhere.
+    #[test]
+    fn rdna4_f16_follows_the_host() {
+        assert!(rdna4_for(true, None));
+        assert!(!rdna4_for(false, None));
+        assert!(!rdna4_for(true, Some(false)));
+        assert!(!rdna4_for(false, Some(true)), "forced on for an unsupported host");
+        assert!(rdna4_for(true, Some(true)));
+        assert_eq!(parse_switch(Some(" 1 ")), Some(true));
+        assert_eq!(parse_switch(Some("yes")), None);
+        TEST_SWITCHES.with(|s| s.borrow_mut().push(("LARP_RDNA4_F16", None)));
+        TEST_HOST_RDNA4.set(Some(false));
+        assert!(!rdna4_f16_enabled(), "NVIDIA, Intel, RDNA2/3, Wine");
+        TEST_HOST_RDNA4.set(Some(true));
+        assert!(rdna4_f16_enabled(), "RDNA4");
+        // Forced on for an unsupported host: still off.
+        TEST_SWITCHES.with(|s| s.borrow_mut().insert(0, ("LARP_RDNA4_F16", Some(true))));
+        TEST_HOST_RDNA4.set(Some(false));
+        assert!(!rdna4_f16_enabled(), "LARP_RDNA4_F16=1 on a non-RDNA4 host");
+        TEST_SWITCHES.with(|s| s.borrow_mut().insert(0, ("LARP_RDNA4_F16", Some(false))));
+        TEST_HOST_RDNA4.set(Some(true));
+        assert!(!rdna4_f16_enabled(), "LARP_RDNA4_F16=0 on RDNA4");
     }
 }
 

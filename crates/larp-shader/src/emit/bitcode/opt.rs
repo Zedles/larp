@@ -2117,6 +2117,25 @@ impl Module {
         self.drop_unused_tables();
     }
 
+    /// Every `dx.op` call in the blocks reached from the entry, as `<name> <opcode>`: what
+    /// the module, as it is written, calls.
+    #[cfg(test)]
+    pub(crate) fn live_dx_ops(&self) -> Vec<String> {
+        let reached = self.reached();
+        let mut out = Vec::new();
+        for (_, blk) in self.blocks.iter().enumerate().filter(|(b, _)| reached[*b]) {
+            for &i in blk.phis.iter().chain(&blk.body) {
+                if let Op::Call(f, args) = &self.insts[i as usize].op
+                    && let Some(name) = self.funcs[*f as usize].name.strip_prefix("dx.op.")
+                {
+                    let opcode = args.first().and_then(|&a| self.int_k(a)).map(|(_, k)| k);
+                    out.push(format!("{name} {}", opcode.map_or("?".to_owned(), |k| k.to_string())));
+                }
+            }
+        }
+        out
+    }
+
     /// See [`Usage`]: over the blocks reached from the entry.
     pub(crate) fn usage(&self) -> Usage {
         let mut u = Usage::default();

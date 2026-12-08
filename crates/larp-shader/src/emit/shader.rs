@@ -1179,6 +1179,10 @@ impl Shader {
             self.m.unify_pixel_discards();
         }
         self.m.single_latches();
+        #[cfg(test)]
+        for call in self.m.live_dx_ops() {
+            record(|| format!("written {call}"));
+        }
         let bitcode = self.m.write();
         let mut dxil = Vec::with_capacity(24 + bitcode.len());
         dxil.extend((kind << 16 | 0x66).to_le_bytes());
