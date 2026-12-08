@@ -90,6 +90,9 @@ mod halves;
 pub mod hdr;
 pub(crate) mod hudless;
 mod host;
+/// The session's `PowerRequestDisplayRequired` request, kept on for a
+/// running title ([`power::acquire`]).
+pub mod power;
 pub mod nvapi;
 mod indirect;
 pub mod list;

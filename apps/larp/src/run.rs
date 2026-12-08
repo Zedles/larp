@@ -315,6 +315,12 @@ pub fn run(
     // Start only after setup succeeds, immediately before title code can run.
     // The guard joins its worker before the mapped image is released.
     let _title_watchdog = quiet_title_watchdog(image.base(), &original_hash);
+    // As on the console, the host's screen stays on for the whole session
+    // (loading screens, pause menus, cutscenes); `LARP_KEEP_DISPLAY=0`
+    // leaves the host's screen timeout in control.
+    let _display_awake =
+        keep_display_on(std::env::var_os("LARP_KEEP_DISPLAY").as_deref())
+            .then(larp_gpu::power::acquire);
     // SAFETY: imports are bound; from here on we run title code.
     let main =
         unsafe { image.clone().spawn_main(dlls, larp_hle::modules::placement::title_thread)? };
@@ -378,6 +384,43 @@ fn keep_graphics_pipelines(env: Option<&std::ffi::OsStr>, setting: Option<&str>)
             );
             false
         }
+    }
+}
+
+/// Whether the host's screen is kept on for the title session: on unless
+/// `LARP_KEEP_DISPLAY` is set to `0` (read trimmed, as the other `LARP_`
+/// switches). Any value but `0` keeps the display on; an unrecognized one
+/// is said once.
+fn keep_display_on(env: Option<&std::ffi::OsStr>) -> bool {
+    let Some(value) = env else {
+        return true;
+    };
+    match value.to_str().map(str::trim) {
+        Some("0") => false,
+        _ => {
+            if !matches!(value.to_str().map(str::trim), Some("1")) {
+                tracing::warn!(
+                    value = ?value,
+                    "LARP_KEEP_DISPLAY: not 0 or 1, the display is kept on"
+                );
+            }
+            true
+        }
+    }
+}
+
+#[cfg(test)]
+mod keep_display_tests {
+    use super::keep_display_on;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn the_display_is_kept_on_except_an_explicit_zero() {
+        assert!(keep_display_on(None));
+        assert!(keep_display_on(Some(OsStr::new("1"))));
+        assert!(!keep_display_on(Some(OsStr::new("0"))));
+        assert!(!keep_display_on(Some(OsStr::new("0 "))), "trimmed, as the others");
+        assert!(keep_display_on(Some(OsStr::new("on"))));
     }
 }
 
