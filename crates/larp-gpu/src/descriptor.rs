@@ -2120,12 +2120,12 @@ mod view_index_tests {
 
 #[cfg(test)]
 mod tests {
-    use super::{View, Views, normalize_placed_desc, shape_of};
+    use super::{View, ViewIndex, Views, normalize_placed_desc, shape_of, view_hash};
 
     fn views() -> Views {
         Views {
             list: Vec::new(),
-            index: std::collections::BTreeMap::new(),
+            index: ViewIndex::default(),
             by_resource: std::collections::BTreeMap::new(),
             free: Vec::new(),
             ownerless: std::collections::VecDeque::new(),
