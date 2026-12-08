@@ -102,7 +102,9 @@ pub(super) fn snapshot(s: &State) -> Vec<Entry> {
     }
     let profile = mouse::profile();
     out.push(entry(CONTROLS_SECTION, "profile", profile.as_str()));
-    out.push(entry(CONTROLS_SECTION, "enabled", if mouse::live_enabled() { "1" } else { "0" }));
+    if mouse::controls_mode() != mouse::ControlsMode::Pad {
+        out.push(entry(CONTROLS_SECTION, "enabled", if mouse::live_enabled() { "1" } else { "0" }));
+    }
     out.push(entry(CONTROLS_SECTION, "sensitivity", format!("{:.2}", mouse::look_sensitivity())));
     out.push(entry(CONTROLS_SECTION, "invert_y", if mouse::look_invert_y() { "1" } else { "0" }));
     out.push(entry(CONTROLS_SECTION, "wheel_invert", if mouse::wheel_invert() { "1" } else { "0" }));
@@ -349,16 +351,17 @@ impl Outcome {
     }
 }
 
-/// Whether a start option's change waits for the next start: not the display
-/// mode (set at once, as Alt+Enter does), not the panels' (read at their next
-/// painting), and not live DualSense controls (`ds_trigger_strength`,
-/// `ds_lightbar`, `haptics_gain`, or `ds_haptics` while the mixer hook is active).
+/// Whether a start option's change waits for the next start: not the input
+/// mode (switched live; only button icons wait), not the display mode (set at
+/// once, as Alt+Enter does), not the panels' (read at their next painting),
+/// and not live DualSense controls (`ds_trigger_strength`, `ds_lightbar`,
+/// `haptics_gain`, or `ds_haptics` while the mixer hook is active).
 fn start_needs_restart(key: &str) -> bool {
     start_needs_restart_with_haptics(key, crate::modules::gameinput::dualsense_haptics_live())
 }
 
 fn start_needs_restart_with_haptics(key: &str, haptics_live: bool) -> bool {
-    !matches!(key, "display_mode" | "ds_trigger_strength" | "ds_lightbar" | "haptics_gain")
+    !matches!(key, "controls" | "display_mode" | "ds_trigger_strength" | "ds_lightbar" | "haptics_gain")
         && !key.starts_with("panel_")
         && !(key == "ds_haptics" && haptics_live)
 }
@@ -425,7 +428,12 @@ pub(super) fn apply(s: &mut State, mut plan: Plan) -> Outcome {
     let mut controls = std::mem::take(&mut plan.controls);
     if controls.enabled.is_some() && mouse::controls_mode() == mouse::ControlsMode::Pad {
         controls.enabled = None;
-        plan.skipped.push((format!("{CONTROLS_SECTION}.enabled"), "fixed by LARP_CONTROLS=pad".to_owned()));
+        let why = if extra::start("controls").is_some_and(extra::fixed) {
+            "fixed by LARP_CONTROLS=pad"
+        } else {
+            "disabled while Input mode is Gamepad"
+        };
+        plan.skipped.push((format!("{CONTROLS_SECTION}.enabled"), why.to_owned()));
     }
     let controls_count = controls.count();
     // Read before the import changes them: what runs now against what is asked.
@@ -931,15 +939,65 @@ mod tests {
 
     #[test]
     fn panels_and_the_display_mode_do_not_ask_for_a_restart() {
+        assert!(!start_needs_restart("controls"));
         assert!(!start_needs_restart("display_mode"));
         assert!(!start_needs_restart("ds_trigger_strength"));
         assert!(!start_needs_restart("panel_shown"));
         assert!(!start_needs_restart("panel_anything"));
+        assert!(start_needs_restart("prompts"));
         assert!(!start_needs_restart("ds_lightbar"));
         assert!(!start_needs_restart("haptics_gain"));
         assert!(!start_needs_restart_with_haptics("ds_haptics", true));
         assert!(start_needs_restart_with_haptics("ds_haptics", false));
         assert!(start_needs_restart("advisor"));
+    }
+
+    #[test]
+    fn importing_controls_mode_switches_live_without_restart_and_gates_enabled() {
+        let _guard = mouse::lock_controls_mode_for_test();
+        if extra::start("controls").is_some_and(extra::fixed) {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("larp-share-controls-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("a scratch folder");
+        let mut s = State {
+            path: dir.join("settings.ini"),
+            file: super::super::file::File::parse(&super::super::file::default_text()),
+            opts: SETTINGS
+                .iter()
+                .map(|def| super::super::Opt { def, wanted: None, running: None, queued: None, title: None, env: None })
+                .collect(),
+            menu: Default::default(),
+            manager: None,
+            live: false,
+            applied: false,
+        };
+
+        mouse::set_controls_mode_live(mouse::ControlsMode::Auto);
+        let to_pad = "[larp-settings]\nversion = 1\n[menu]\ncontrols = pad\n[controls]\nenabled = 1\n";
+        let outcome = apply(&mut s, plan(&parse(to_pad).unwrap()));
+        assert_eq!(mouse::controls_mode(), mouse::ControlsMode::Pad);
+        assert!(!mouse::mnk_enabled());
+        assert!(!outcome.restart);
+        assert_eq!(outcome.applied, 1);
+        assert_eq!(outcome.skipped.len(), 1);
+        assert_eq!(outcome.skipped[0].0, "controls.enabled");
+        assert_eq!(outcome.skipped[0].1, "disabled while Input mode is Gamepad");
+
+        let exported = snapshot(&s);
+        assert!(exported.iter().any(|e| e.section == MENU_SECTION && e.key == "controls" && e.value == "pad"));
+        assert!(!exported.iter().any(|e| e.section == CONTROLS_SECTION && e.key == "enabled"));
+
+        let to_mnk = "[larp-settings]\nversion = 1\n[menu]\ncontrols = mnk\n";
+        let outcome = apply(&mut s, plan(&parse(to_mnk).unwrap()));
+        assert_eq!(mouse::controls_mode(), mouse::ControlsMode::Mnk);
+        assert!(mouse::mnk_enabled());
+        assert!(!outcome.restart);
+        assert!(outcome.skipped.is_empty());
+        assert_eq!(outcome.applied, 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

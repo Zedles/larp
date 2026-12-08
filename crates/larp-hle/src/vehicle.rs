@@ -65,11 +65,13 @@ const ENTITY_TYPE_VEHICLE: u8 = 2;
 const ENTITY_TYPE_PED: u8 = 3;
 const INVALID_HANDLE_IDX: u32 = 0x0001_ffff;
 /// The vehicle's model info (`[veh + 0x20]`): `(u8 [+0x99] & 7) == 5` is a
-/// vehicle's; `u32 [+0x1dc]` its type (1 plane, 5 helicopter, 6 blimp).
+/// vehicle's; `u32 [+0x1dc]` its type (`0=car, 1=plane, 2=quad, 5=heli,
+/// 6=blimp, 7=bike, 8=bicycle, 9..=11=boat, 12..=13=train`).
 const MODEL_TYPE_MASK: u8 = 0x07;
 const MODEL_TYPE_VEHICLE: u8 = 5;
 const VEH_MODEL_TYPE_OFF: u64 = 0x1dc;
 const VEH_TYPE_AIRCRAFT_MASK: u32 = 0x62;
+const VEH_TYPE_BOAT_MASK: u32 = 0x0e00;
 /// The peds' component table: stride (u32), map (*u16), pools.
 const PED_COMP_STRIDE: usize = 0x0abb_eecc;
 const PED_COMP_MAP: usize = 0x0abb_eed8;
@@ -88,7 +90,7 @@ const GLOBAL_COMP_REGISTRY: usize = 0x0abb_f3b0;
 const GLOBAL_COMP_REG_STRIDE: usize = 0x238;
 const VEH_SEAT_COMP_SLOT_OFF: usize = 0x77;
 
-/// The image, once it is known to be build 1.0.2.1 and a feature is on (0: off).
+/// The image, once it is known to be build 1.0.2.1 (0: unsupported build).
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static AC_AFTER: AtomicUsize = AtomicUsize::new(0);
 static AC_HOOKED: AtomicBool = AtomicBool::new(false);
@@ -173,6 +175,7 @@ pub enum Seat {
     #[default]
     None,
     Driver,
+    BoatDriver,
     AircraftPilot,
     Passenger,
 }
@@ -201,16 +204,20 @@ pub unsafe fn install(blake3_hex: &str, base: usize) {
     let hook_auto_center = ac_mode != AutoCenterMode::On || crate::mousehook::active();
     let weapon_read = mouse::weapon_read_wanted();
     let flight_keys = mouse::flight_keys_wanted();
+    if blake3_hex.to_ascii_lowercase().starts_with(BUILD_1_0_2_1) {
+        // Always record the image base on build 1.0.2.1 so read-only queries like
+        // `seat()` work for controller users even when no vehicle hook is active.
+        BASE.store(base, Ordering::Release);
+    }
     if !driving && !hook_auto_center && !weapon_read && !flight_keys {
         return;
     }
-    if !blake3_hex.to_ascii_lowercase().starts_with(BUILD_1_0_2_1) {
+    if BASE.load(Ordering::Acquire) == 0 {
         tracing::warn!(
             "vehicle controls: not for this build, keyboard driving and the auto-center switch stay off"
         );
         return;
     }
-    BASE.store(base, Ordering::Release);
     AUTO_CENTER_MODE.store(ac_mode as u8, Ordering::Release);
     if driving {
         KEYBOARD_DRIVING.store(true, Ordering::Relaxed);
@@ -356,39 +363,35 @@ fn in_play(base: usize) -> bool {
     }
 }
 
-/// Where the local player sits: none on foot, out of play, or when neither
-/// feature is on.
+/// Where the local player sits: `Seat::None` on foot, out of play, or on unsupported builds.
 pub fn seat() -> Seat {
     static LAST: AtomicU8 = AtomicU8::new(0);
     let base = BASE.load(Ordering::Acquire);
-    let seat = if base == 0 || !in_play(base) {
-        Seat::None
+    let (seat, veh_type) = if base == 0 || !in_play(base) {
+        (Seat::None, None)
     } else {
         // SAFETY: the 1.0.2.1 image's local player, then its entity state,
         // each pointer checked before it is read through.
         unsafe {
             let player = ((base + LOCAL_PLAYER) as *const u64).read_unaligned();
             if !ptr_ok(player) {
-                Seat::None
+                (Seat::None, None)
             } else {
                 let handle = ((player + 0x9c) as *const u32).read_unaligned();
                 match vehicle_ped_is_in(base, player, handle) {
-                    None => Seat::None,
+                    None => (Seat::None, None),
                     Some(veh) if is_driver_of(base, veh, player) => {
-                        if is_aircraft(veh) {
-                            Seat::AircraftPilot
-                        } else {
-                            Seat::Driver
-                        }
+                        let vt = vehicle_model_type(veh);
+                        (classify_driver_seat(vt), vt)
                     }
-                    Some(_) => Seat::Passenger,
+                    Some(veh) => (Seat::Passenger, vehicle_model_type(veh)),
                 }
             }
         }
     };
     let code = seat as u8;
     if LAST.swap(code, Ordering::Relaxed) != code {
-        tracing::debug!(?seat, "vehicle controls: seat changed");
+        tracing::debug!(?seat, ?veh_type, "vehicle controls: seat changed");
     }
     seat
 }
@@ -629,12 +632,20 @@ unsafe fn is_driver_of(base: usize, veh: u64, player: u64) -> bool {
     }
 }
 
+fn classify_driver_seat(veh_type: Option<u32>) -> Seat {
+    match veh_type {
+        Some(t) if t <= 31 && (VEH_TYPE_AIRCRAFT_MASK >> t) & 1 != 0 => Seat::AircraftPilot,
+        Some(t) if t <= 31 && (VEH_TYPE_BOAT_MASK >> t) & 1 != 0 => Seat::BoatDriver,
+        _ => Seat::Driver,
+    }
+}
+
 /// # Safety
 /// `veh` may be any value.
-unsafe fn is_aircraft(veh: u64) -> bool {
+unsafe fn vehicle_model_type(veh: u64) -> Option<u32> {
     let veh = veh & !0x0f;
     if !ptr_ok(veh) {
-        return false;
+        return None;
     }
     // SAFETY: the vehicle's model info, pointer-checked.
     unsafe {
@@ -642,10 +653,9 @@ unsafe fn is_aircraft(veh: u64) -> bool {
         if !ptr_ok(model_info)
             || ((model_info + 0x99) as *const u8).read() & MODEL_TYPE_MASK != MODEL_TYPE_VEHICLE
         {
-            return false;
+            return None;
         }
-        let veh_type = ((model_info + VEH_MODEL_TYPE_OFF) as *const u32).read_unaligned();
-        veh_type <= 6 && (VEH_TYPE_AIRCRAFT_MASK >> veh_type) & 1 != 0
+        Some(((model_info + VEH_MODEL_TYPE_OFF) as *const u32).read_unaligned())
     }
 }
 
@@ -706,6 +716,21 @@ mod tests {
 
     fn write_u32(buf: &mut [u8], off: usize, val: u32) {
         buf[off..off + 4].copy_from_slice(&val.to_ne_bytes());
+    }
+
+    #[test]
+    fn classify_driver_seat_separates_aircraft_boats_and_land_vehicles() {
+        for air in [1, 5, 6] {
+            assert_eq!(classify_driver_seat(Some(air)), Seat::AircraftPilot);
+        }
+        for boat in [9, 10, 11] {
+            assert_eq!(classify_driver_seat(Some(boat)), Seat::BoatDriver);
+        }
+        for land in [0, 2, 7, 8, 12, 13] {
+            assert_eq!(classify_driver_seat(Some(land)), Seat::Driver);
+        }
+        assert_eq!(classify_driver_seat(None), Seat::Driver);
+        assert_eq!(classify_driver_seat(Some(99)), Seat::Driver);
     }
 
     #[test]

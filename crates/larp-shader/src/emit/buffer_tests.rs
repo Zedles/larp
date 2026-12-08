@@ -203,10 +203,10 @@ mod gpu {
     fn build_cs_with_table_entry(
         body: &[u32],
         heap: bool,
-        extra_uav: Option<u32>,
+        extra_view: Option<(u32, ResourceType)>,
         check: impl FnOnce(&lower::Lowered),
     ) -> HostShader {
-        build_cs_full(body, heap, [1, 1, 1], false, false, extra_uav, check)
+        build_cs_full(body, heap, [1, 1, 1], false, false, extra_view, check)
     }
 
     fn build_cs_full(
@@ -215,7 +215,7 @@ mod gpu {
         threads: [u32; 3],
         wave64: bool,
         emitted: bool,
-        extra_uav: Option<u32>,
+        extra_view: Option<(u32, ResourceType)>,
         check: impl FnOnce(&lower::Lowered),
     ) -> HostShader {
         let mut words = vec![s_mov_b32(5, 0x80)];
@@ -264,8 +264,8 @@ mod gpu {
             }),
             code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
         };
-        if let Some(table_offset_dwords) = extra_uav {
-            native.used.push(UsedResource { table_offset_dwords, ..native.used[0] });
+        if let Some((table_offset_dwords, kind)) = extra_view {
+            native.used.push(UsedResource { table_offset_dwords, kind, ..native.used[0] });
         }
         if heap {
             native.layout.push(RootParam {
@@ -339,6 +339,38 @@ mod gpu {
     }
 
     #[test]
+    fn scalar_table_srv_reads_at_computed_offsets_take_a_bounded_view_by_hash() {
+        use super::super::by_hash::{Lowering, enter_lowering};
+
+        let mut descriptor = s_load_dwordx4(12, 4);
+        descriptor[1] |= 32; // table slot 1, entry 1
+        // s_buffer_load_dwordx2 s[16:17], s[12:15], immediate 8 or register s0.
+        for listed in [false, true] {
+            let _lowering = enter_lowering(Lowering {
+                bounded_scalar_reads: listed,
+                ..Lowering::default()
+            });
+            for (offset, computed) in [((125 << 25) | 8, false), (0, true)] {
+                let mut body = descriptor.to_vec();
+                body.extend([0xf424_0406, offset]);
+                body.push(vop1(0x001, 0, sgpr(17)));
+                build_cs_with_table_entry(&body, false, Some((8, ResourceType::Srv)), |lowered| {
+                    // Only a read the code places may pass the view's end, and only a
+                    // program `by_hash` names is bound by it: every other keeps the heap form.
+                    assert_eq!(
+                        lowered.slot_views.contains(&(1, 1)),
+                        listed && computed,
+                        "listed {listed}, computed {computed}"
+                    );
+                });
+                build_cs_with_table_entry(&body, false, Some((8, ResourceType::Cbv)), |lowered| {
+                    assert!(!lowered.slot_views.contains(&(1, 1)));
+                });
+            }
+        }
+    }
+
+    #[test]
     fn scalar_uint_table_uav_emits_integer_load_and_full_mask_store() {
         use super::super::by_hash::{Lowering, enter_lowering};
 
@@ -354,7 +386,7 @@ mod gpu {
             body.extend(mubuf(0x07, 1, 5, 12, true, 0));
             body.extend(mubuf(0x00, 0, 5, 12, true, 0));
             // Put the next descriptor inside the same declared UAV range; it is not the UINT view.
-            build_cs_with_table_entry(&body, false, Some(480), |lowered| {
+            build_cs_with_table_entry(&body, false, Some((480, ResourceType::Uav)), |lowered| {
                 assert_eq!(
                     lowered.typed_buffer_accesses,
                     [
@@ -661,6 +693,24 @@ mod gpu {
         assert!(ran > 0, "no SM 6.6 device");
     }
 
+    #[test]
+    fn half_conversion_ignores_the_other_half_of_the_register() {
+        // v_and_b32 v0, 0xffff, v1; v_cvt_f32_f16 v0, v0.
+        let shader = build_valu_cs(&[0x1b << 25 | 1 << 9 | 0xff, 0xffff, vop1(0x00b, 0, vgpr(0))]);
+        let cases = [
+            (0x0000, 0.0f32), (0x8000, -0.0), (0x0001, 2.0f32.powi(-24)),
+            (0xbc00, -1.0), (0x7bff, 65504.0), (0x7c00, f32::INFINITY), (0x7e00, f32::NAN),
+        ];
+        let inputs = cases.map(|(low, expected)| [0xa5a5_0000 | low, expected.to_bits(), 0, 0]);
+        run_cases(&shader, &inputs, |backend, [word, expected, ..], got| {
+            if f32::from_bits(expected).is_nan() {
+                assert!(f32::from_bits(got).is_nan(), "{backend}: {word:#x}");
+            } else {
+                assert_eq!(got, expected, "{backend}: {word:#x}");
+            }
+        });
+    }
+
     /// Codes of the normalized formats sampled below: every code of up to
     /// 10 bits; for 16 bits a stride, the RX 6700 XT's division misses
     /// (257, 261, ...) and the ends.
@@ -820,6 +870,22 @@ mod gpu {
     const fn s_cbranch_execz(skip: u32) -> u32 {
         0xBF80_0000 | 8 << 16 | skip
     }
+    /// SOPP `s_cbranch_vccz` `skip` dwords ahead of the next instruction.
+    const fn s_cbranch_vccz(skip: u32) -> u32 {
+        0xBF80_0000 | 6 << 16 | skip
+    }
+    /// SOPP `s_cbranch_scc1` `skip` dwords ahead of the next instruction.
+    const fn s_cbranch_scc1(skip: u32) -> u32 {
+        0xBF80_0000 | 5 << 16 | skip
+    }
+    /// SOPP `s_cbranch_scc0` `skip` dwords ahead of the next instruction.
+    const fn s_cbranch_scc0(skip: u32) -> u32 {
+        0xBF80_0000 | 4 << 16 | skip
+    }
+    /// SOPC `s_cmp_eq_u32 s<s>, 0`.
+    const fn s_cmp_eq_0(s: u32) -> u32 {
+        0xBF00_0000 | 6 << 16 | 128 << 8 | s
+    }
 
     /// SOPP `s_barrier`.
     const S_BARRIER: u32 = 0xBF8A_0000;
@@ -838,9 +904,9 @@ mod gpu {
     fn translated(body: &[u32], threads: u32, wave64: bool, host_wave32: bool) -> (Vec<(bool, bool)>, usize) {
         super::super::shader::HEAP_HANDLES.with(|h| h.borrow_mut().clear());
         super::super::WIDENED.set(0);
-        let was = lower::TEST_HOST_WAVE32.replace(Some(host_wave32));
+        let was = lower::TEST_HOST_WAVE.replace(Some(if host_wave32 { 32 } else { 64 }));
         build_cs_with(body, false, [threads, 1, 1], wave64, true);
-        lower::TEST_HOST_WAVE32.set(was);
+        lower::TEST_HOST_WAVE.set(was);
         let handles = super::super::shader::HEAP_HANDLES.with(|h| h.take());
         assert!(!handles.is_empty(), "no heap handle made");
         (handles, super::super::WIDENED.get())
@@ -1069,6 +1135,104 @@ mod gpu {
             assert_eq!(widened, 0, "{threads} threads: {handles:?}");
             assert!(all_non_uniform(&handles), "{threads} threads: {handles:?}");
         }
+    }
+
+    /// The program of `body` ([`handles_of`]'s, a wave32 one in a group of 32 threads) with the
+    /// widening's guess of the inner branches and without: its DXIL, the branches widened and
+    /// the widening's rounds.
+    fn with_and_without_guess(body: &[u32]) -> [(Vec<u8>, usize, usize); 2] {
+        use super::super::{NO_GUESS, WIDEN_ROUNDS, WIDENED};
+        [false, true].map(|no_guess| {
+            let guess = NO_GUESS.replace(no_guess);
+            let host = lower::TEST_HOST_WAVE32.replace(Some(false));
+            WIDENED.set(0);
+            WIDEN_ROUNDS.set(0);
+            let dxil = build_cs_with(body, false, [32, 1, 1], false, true).dxil;
+            lower::TEST_HOST_WAVE32.set(host);
+            NO_GUESS.set(guess);
+            (dxil, WIDENED.get(), WIDEN_ROUNDS.get())
+        })
+    }
+
+    /// Three skips nested around a descriptor loaded again, each on a lane mask that only the
+    /// skip around it decides for a lane: a `vccz` skip on a per-lane compare; inside it an
+    /// `execz` skip on EXEC joined from a scalar branch that set it to that compare or left it
+    /// (every lane past the first skip has its bit set either way, until the wave takes that
+    /// skip together); inside that one more, on EXEC joined from one set to every lane or left.
+    fn three_rings() -> Vec<u32> {
+        let mut body = vec![
+            v_cmp_eq_v0(0),
+            s_cbranch_vccz(10),
+            s_cmp_eq_0(0),
+            s_cbranch_scc1(1),
+            s_mov_b32(EXEC_LO as u8, VCC_LO as u8),
+            s_cbranch_execz(6),
+            s_cmp_eq_0(1),
+            s_cbranch_scc1(1),
+            s_mov_b32(EXEC_LO as u8, 193), // -1: every lane
+            s_cbranch_execz(2),
+        ];
+        body.extend_from_slice(&s_load_dwordx4(8, 4));
+        body
+    }
+
+    /// [`three_rings`]: each round of the widening finds the next skip per-lane only once the
+    /// one around it is wide, so it takes a round per skip; its guess of the inner skips
+    /// (`inner_lane_branches`) saves one, and the translation is the same.
+    #[test]
+    fn widening_guesses_the_inner_skips_and_saves_a_round() {
+        let [guess, none] = with_and_without_guess(&three_rings());
+        assert!(guess.0 == none.0, "the same translation");
+        assert_eq!((guess.1, none.1), (3, 3), "the three skips wide");
+        assert_eq!((guess.2, none.2), (2, 3), "rounds");
+    }
+
+    /// [`three_rings`] with a fourth skip inside the third, on the SCC of a mask operation
+    /// (`s_and_b32` of EXEC): the guess takes branches on EXEC or VCC only, so the round it
+    /// makes, the third skip wide and not the fourth, stays stuck.
+    fn three_rings_and_an_scc_skip() -> Vec<u32> {
+        let mut body = vec![
+            v_cmp_eq_v0(0),
+            s_cbranch_vccz(12),
+            s_cmp_eq_0(0),
+            s_cbranch_scc1(1),
+            s_mov_b32(EXEC_LO as u8, VCC_LO as u8),
+            s_cbranch_execz(8),
+            s_cmp_eq_0(1),
+            s_cbranch_scc1(1),
+            s_mov_b32(EXEC_LO as u8, 193), // -1: every lane
+            s_cbranch_execz(4),
+            // s_and_b32 s30, exec_lo, -1 (SCC: some lane's bit set)
+            0x8000_0000 | 0x0E << 23 | 30 << 16 | 193 << 8 | EXEC_LO,
+            s_cbranch_scc0(2),
+        ];
+        body.extend_from_slice(&s_load_dwordx4(8, 4));
+        body
+    }
+
+    /// [`three_rings_and_an_scc_skip`]: the guess is dropped, its round made again without
+    /// it, and the widening goes on as it would have: a round more, the same translation.
+    #[test]
+    fn widening_drops_a_guess_whose_round_stays_stuck() {
+        let [guess, none] = with_and_without_guess(&three_rings_and_an_scc_skip());
+        assert!(guess.0 == none.0, "the same translation");
+        assert_eq!((guess.1, none.1), (4, 4), "the four skips wide");
+        assert_eq!((guess.2, none.2), (5, 4), "rounds");
+    }
+
+    /// [`three_rings`] with the passes of the round that tries the guess refusing it (as a
+    /// structure pass would a guessed branch whose lane conditions grow too large): the guess
+    /// is dropped, that round made again without it, and the widening goes on as it would
+    /// have: a round more, the same translation.
+    #[test]
+    fn widening_drops_a_guess_whose_round_the_passes_refuse() {
+        use super::super::REFUSE_TRIAL;
+        let refuse = REFUSE_TRIAL.replace(true);
+        let [guess, none] = with_and_without_guess(&three_rings());
+        REFUSE_TRIAL.set(refuse);
+        assert!(guess.0 == none.0, "the same translation");
+        assert_eq!((guess.1, none.1), (3, 3), "the three skips wide");
+        assert_eq!((guess.2, none.2), (4, 3), "rounds");
     }
 
     /// [`per_lane_skip`] where the skip is not taken wave-wide (the form after the retry
@@ -1491,5 +1655,187 @@ mod gpu {
             assert!(!ops.iter().any(|o| o.starts_with("handle 0x100a")), "no typed handle: {ops:?}");
             assert_eq!(ops.iter().filter(|o| *o == name).count(), 1, "{ops:?}");
         }
+    }
+
+    // ---- RDNA4 f16 narrowing (`lower.rs` `rdna4_f16_enabled`), each way ----
+
+    /// VOP2 `op vdst, src0, vsrc1`.
+    const fn vop2(op: u8, vdst: u8, src0: u16, vsrc1: u8) -> u32 {
+        (op as u32) << 25 | (vdst as u32) << 17 | (vsrc1 as u32) << 9 | (src0 as u32 & 0x1FF)
+    }
+
+    /// The host as RDNA4 (`rdna4`) or as another GPU, for the translations this thread makes,
+    /// with `LARP_RDNA4_F16` unset whatever the environment says.
+    fn as_host(rdna4: bool) -> &'static str {
+        super::super::lower::TEST_SWITCHES.with(|s| {
+            let mut s = s.borrow_mut();
+            s.retain(|(v, _)| *v != "LARP_RDNA4_F16");
+            s.push(("LARP_RDNA4_F16", None));
+        });
+        super::super::lower::TEST_HOST_RDNA4.set(Some(rdna4));
+        if rdna4 { "rdna4 forms" } else { "general forms" }
+    }
+
+    const INF: u32 = 0x7F80_0000;
+    const NAN: u32 = 0x7FC0_0000;
+    const NEG_ZERO: u32 = 0x8000_0000;
+    const ONE: u32 = 0x3F80_0000;
+
+    /// The console's f32 to f16 toward zero (the old bit sequence): a finite
+    /// overflow is 65504, never infinity; denormal halves cut, f32 denormals zero;
+    /// a NaN keeps its sign and the top of its payload, quieted.
+    fn f16_toward_zero(bits: u32) -> u16 {
+        let sign = (bits >> 16 & 0x8000) as u16;
+        let a = bits & 0x7FFF_FFFF;
+        sign | match a {
+            _ if a > INF => 0x7E00 | (a >> 13 & 0x3FF) as u16,
+            INF => 0x7C00,
+            0x4780_0000.. => 0x7BFF,
+            0x3880_0000.. => ((a - 0x3800_0000) >> 13) as u16,
+            _ if a >> 23 == 0 => 0,
+            _ => ((a & 0x7F_FFFF | 0x80_0000) >> (126 - (a >> 23)).min(31)) as u16,
+        }
+    }
+
+    /// The console's f32 to f16 to nearest even.
+    fn f16_nearest(bits: u32) -> u16 {
+        let sign = (bits >> 16 & 0x8000) as u16;
+        let a = bits & 0x7FFF_FFFF;
+        sign | match a {
+            _ if a > INF => 0x7E00 | (a >> 13 & 0x3FF) as u16,
+            0x3880_0000.. => {
+                let r = a - 0x3800_0000;
+                ((r + 0xFFF + (r >> 13 & 1)) >> 13).min(0x7C00) as u16
+            }
+            _ if a >> 23 == 0 => 0,
+            _ => {
+                let mant = a & 0x7F_FFFF | 0x80_0000;
+                let s = (126 - (a >> 23)).min(31);
+                let q = mant >> s;
+                let half = mant >> (s - 1) & 1;
+                let rest = mant & ((1 << (s - 1)) - 1) != 0;
+                let up = half & u32::from(rest || q & 1 != 0);
+                (q + up) as u16
+            }
+        }
+    }
+
+    /// f32 values around every edge of a half: overflow, infinity, signed quiet and
+    /// signaling NaNs with upper payload bits, the smallest normal, denormals, f32
+    /// denormals of both signs, negatives that round to zero, signed zero, ties.
+    const F16_EDGES: &[u32] = &[
+        0x477F_E000, // 65504
+        0x477F_F000, // 65520
+        0x477F_FFFF,
+        0x4780_0000, // 65536
+        0x4974_2400, // 1e6
+        0x7F7F_FFFF, // f32::MAX
+        INF,
+        INF | NEG_ZERO,
+        0xC974_2400, // -1e6
+        NAN,
+        0xFFC0_0000, // a negative quiet NaN
+        0x7FFF_E000, // a quiet NaN with every upper payload bit
+        0x7FA0_0000, // a signaling NaN with an upper payload bit
+        0xFFBF_E000, // a negative signaling NaN, upper payload bits set
+        0x7F80_2000, // a signaling NaN, the lowest upper payload bit only
+        0x7F80_0001, // a NaN with only low payload bits
+        ONE,
+        0x3F80_0001,
+        0x3F7F_FFFF,
+        0x3F80_1000, // a tie at 1 + 2^-11
+        0x3F80_3000,
+        0x3880_0000, // the smallest normal half
+        0x387F_FFFF,
+        0x3580_0000, // 2^-20, a denormal half
+        0x33C0_0000, // 1.5 x 2^-24
+        0x3300_0000, // 2^-25
+        0x3340_0000, // 0.75 x 2^-24
+        0xB580_0000, // -2^-20
+        0xB300_0000, // -2^-25: a negative zero either way
+        0xB2FF_FFFF, // a negative just under it: a negative zero either way
+        0xB340_0000, // -0.75 x 2^-24: a negative zero toward zero, -2^-24 to nearest
+        0x0000_0001, // an f32 denormal
+        0x8000_0001, // a negative f32 denormal
+        0x807F_FFFF, // the largest negative f32 denormal
+        NEG_ZERO,
+        0,
+    ];
+
+    /// The adapter a backend runs on, for the test's report.
+    fn adapter_of(warp: bool) -> String {
+        if warp {
+            return "WARP".to_owned();
+        }
+        // SAFETY: plain DXGI/D3D12 calls with valid out pointers.
+        unsafe {
+            let Ok(factory) = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0)) else {
+                return "no factory".to_owned();
+            };
+            let mut device: Option<ID3D12Device> = None;
+            if D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).is_err() {
+                return "no device".to_owned();
+            }
+            let Some(device) = device else { return "no device".to_owned() };
+            match factory.EnumAdapterByLuid::<IDXGIAdapter1>(device.GetAdapterLuid()).and_then(|a| a.GetDesc1()) {
+                Ok(d) => {
+                    let name = String::from_utf16_lossy(&d.Description);
+                    format!("{} ({:#06x}:{:#06x})", name.trim_end_matches('\0'), d.VendorId, d.DeviceId)
+                }
+                Err(e) => e.message().to_string(),
+            }
+        }
+    }
+
+    /// `body` (one conversion into v0 from v1) in each form: the general one and the RDNA4
+    /// one, each in a wave of 32 and in a generated wave of 64. The RDNA4 lowering
+    /// (`legacyF32ToF16`, opcode 130) must be in the written module of the RDNA4 forms only,
+    /// and every result equal `want` in all 16 bits of each half `halves` reads, on every
+    /// backend that ran.
+    fn check_f16_forms(body: &[u32], cases: &[[u32; 4]], halves: fn(u32) -> Vec<u16>, want: fn(u32) -> u16) {
+        let mut wrong = Vec::new();
+        let mut ran = std::collections::BTreeSet::new();
+        for (rdna4, wave64) in [(false, false), (false, true), (true, false), (true, true)] {
+            let host = as_host(rdna4);
+            super::super::lower::TEST_HOST_WAVE32.set(Some(!wave64));
+            let form = format!("{host}, wave{}", if wave64 { 64 } else { 32 });
+            // Through the translator's own emitter; what counts is the module as written,
+            // after its clean-up (a native call whose result is unused is dropped there).
+            let (shader, ops) =
+                super::super::shader::recording(|| build_cs_with(body, false, [1, 1, 1], wave64, true));
+            let written: Vec<&str> = ops.iter().filter_map(|o| o.strip_prefix("written ")).collect();
+            assert!(!written.is_empty(), "{form}: nothing written in {ops:?}");
+            let native = written.iter().filter(|o| **o == "legacyF32ToF16 130").count();
+            assert_eq!(native > 0, rdna4, "{form}: {native} legacyF32ToF16 (opcode 130) in {written:?}");
+            run_cases(&shader, cases, |backend, [x, ..], got| {
+                ran.insert(format!("{form} on {backend}"));
+                let want = want(x);
+                for half in halves(got) {
+                    if half != want {
+                        wrong.push(format!("{form} on {backend}: {x:#010x} gives {half:#06x}, want {want:#06x}"));
+                    }
+                }
+            });
+        }
+        super::super::lower::TEST_HOST_WAVE32.set(None);
+        eprintln!("hardware: {}; ran: {ran:?}", adapter_of(false));
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// `v_cvt_pkrtz_f16_f32` gives the console's halves on every host, all 16 bits of both.
+    #[test]
+    fn f16_rtz_overflow_saturates() {
+        let pkrtz = [vop2(0x2F, 0, vgpr(1), 2)];
+        let cases: Vec<[u32; 4]> = F16_EDGES.iter().map(|&x| [x, x, 0, 0]).collect();
+        check_f16_forms(&pkrtz, &cases, |got| vec![got as u16, (got >> 16) as u16], f16_toward_zero);
+    }
+
+    /// `v_cvt_f16_f32` to nearest even (MODE's default) gives the console's half on every
+    /// host, all 16 bits.
+    #[test]
+    fn f16_nearest_native_matches_bits() {
+        let cvt = [vop1(0x00A, 0, vgpr(1))];
+        let cases: Vec<[u32; 4]> = F16_EDGES.iter().map(|&x| [x, 0, 0, 0]).collect();
+        check_f16_forms(&cvt, &cases, |got| vec![got as u16], f16_nearest);
     }
 }

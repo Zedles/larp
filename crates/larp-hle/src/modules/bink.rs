@@ -16,6 +16,13 @@
 //! Each movie is looked at once, on the first of these calls for it, when
 //! its looping flag is final (`BinkSetWillLoop` may change it after opening).
 //!
+//! A skipped looping movie never ends, so the title's player keeps calling
+//! for its frames for as long as it is open. `BinkWait` paces those calls
+//! at the movie's own frame rate, as it does for a movie that plays: it
+//! answers "not yet" until the next frame is due. Answering "now" every
+//! time left the title's Bink worker spinning through its frame loop, and
+//! it holds a title lock while it does (#3322).
+//!
 //! Imports bound by the loader are wrapped ([`SkipMovies`]): those of the
 //! executable and its DLLs at startup (beneath the FidelityFX interposer,
 //! which only looks at its own DLL), and those of DLLs the title loads
@@ -30,6 +37,7 @@ use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use larp_loader::{ImportResolver, Provenance, Resolution};
 use larp_pe::ImportSymbol;
@@ -114,8 +122,20 @@ const WRAPPERS: [Export; 9] = [
 static ORIGINALS: [AtomicUsize; 9] = [const { AtomicUsize::new(0) }; 9];
 /// The [`Mode`] the wrappers were bound with.
 static MODE: AtomicU8 = AtomicU8::new(Mode::Off as u8);
-/// Open movies seen so far, and whether each is skipped.
-static MOVIES: Mutex<Option<HashMap<usize, bool>>> = Mutex::new(None);
+/// What was decided for an open movie.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Seen {
+    /// It plays: the DLL is called.
+    Played,
+    /// Skipped, and it ends at once.
+    Skipped,
+    /// Skipped, and it loops: its frames are still asked for, paced at its
+    /// frame rate; `due` is when the next one is.
+    SkippedLooping { due: Option<Instant> },
+}
+
+/// Open movies seen so far, and what was decided for each.
+static MOVIES: Mutex<Option<HashMap<usize, Seen>>> = Mutex::new(None);
 
 /// The address an import of `dll!name` found at `address` is bound to:
 /// a wrapper when movies are skipped and it is a wrapped Bink export.
@@ -164,19 +184,25 @@ fn forward(i: usize, movie: *mut Movie, a: usize, b: usize, c: usize) -> usize {
     original(movie, a, b, c)
 }
 
-fn movies() -> std::sync::MutexGuard<'static, Option<HashMap<usize, bool>>> {
+fn movies() -> std::sync::MutexGuard<'static, Option<HashMap<usize, Seen>>> {
     MOVIES.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Whether `movie` is skipped, deciding it the first time; a skipped movie
 /// is (kept) on its last frame.
 fn skipped(movie: *mut Movie) -> bool {
-    if movie.is_null() {
-        return false;
-    }
     let mut movies = movies();
+    seen(&mut movies, movie).is_some_and(|seen| *seen != Seen::Played)
+}
+
+/// What is decided for `movie` (`None` for a null handle), deciding it the
+/// first time.
+fn seen(movies: &mut Option<HashMap<usize, Seen>>, movie: *mut Movie) -> Option<&mut Seen> {
+    if movie.is_null() {
+        return None;
+    }
     let movies = movies.get_or_insert_with(HashMap::new);
-    let skip = *movies.entry(movie as usize).or_insert_with(|| {
+    let seen = movies.entry(movie as usize).or_insert_with(|| {
         // SAFETY: the title passes the handle the DLL opened; it points at
         // the movie structure, which starts with `Movie`.
         let m = unsafe { &*movie };
@@ -197,9 +223,13 @@ fn skipped(movie: *mut Movie) -> bool {
             skip,
             "Bink movie"
         );
-        skip
+        match (skip, looping) {
+            (false, _) => Seen::Played,
+            (true, false) => Seen::Skipped,
+            (true, true) => Seen::SkippedLooping { due: None },
+        }
     });
-    if skip {
+    if *seen != Seen::Played {
         // SAFETY: as above; the title reads these fields, the DLL does not
         // run for this movie any more (except to close it).
         unsafe {
@@ -208,7 +238,46 @@ fn skipped(movie: *mut Movie) -> bool {
             (*movie).last_frame_num = frames;
         }
     }
-    skip
+    Some(seen)
+}
+
+/// The time between two frames of a movie of `rate / div` frames a second;
+/// 30 a second when the movie gives none, and at most a second.
+fn frame_time(rate: u32, div: u32) -> Duration {
+    if rate == 0 || div == 0 {
+        return Duration::from_secs(1) / 30;
+    }
+    Duration::from_secs_f64(f64::from(div) / f64::from(rate)).min(Duration::from_secs(1))
+}
+
+/// `BinkWait`'s answer for a skipped looping movie at `now`: 0 ("show the
+/// next frame") once a frame is due, then 1 ("not yet") until the next one.
+fn paced(due: &mut Option<Instant>, now: Instant, frame: Duration) -> usize {
+    match *due {
+        Some(at) if now < at => 1,
+        _ => {
+            *due = Some(now + frame);
+            0
+        }
+    }
+}
+
+/// `BinkWait`: a movie that plays asks the DLL; a skipped one that ends
+/// never waits; a skipped looping one is paced ([`paced`]).
+extern "system" fn wait(movie: *mut Movie, a: usize, b: usize, c: usize) -> usize {
+    let answer = {
+        let mut movies = movies();
+        match seen(&mut movies, movie) {
+            None | Some(Seen::Played) => None,
+            Some(Seen::Skipped) => Some(0),
+            Some(Seen::SkippedLooping { due }) => {
+                // SAFETY: as in `seen`.
+                let frame = unsafe { frame_time((*movie).frame_rate, (*movie).frame_rate_div) };
+                Some(paced(due, Instant::now(), frame))
+            }
+        }
+    };
+    answer.unwrap_or_else(|| forward(1, movie, a, b, c))
 }
 
 extern "system" fn close(movie: *mut Movie, a: usize, b: usize, c: usize) -> usize {
@@ -231,10 +300,9 @@ macro_rules! wrapper {
     };
 }
 
-// No waiting for the frame's time; nothing to skip; decoding done at once
-// (a started asynchronous decode is reported started and finished); no
-// advancing or seeking off the last frame.
-wrapper!(wait, 1, 0);
+// Nothing to skip; decoding done at once (a started asynchronous decode is
+// reported started and finished); no advancing or seeking off the last
+// frame. (`BinkWait` is [`wait`] above.)
 wrapper!(should_skip, 2, 0);
 wrapper!(do_frame, 3, 0);
 wrapper!(do_frame_async, 4, 1);
@@ -315,6 +383,29 @@ mod tests {
         })
     }
 
+    #[test]
+    fn a_skipped_looping_movie_is_paced_at_its_frame_rate() {
+        let frame = frame_time(30, 1);
+        assert!((frame.as_secs_f64() - 1.0 / 30.0).abs() < 1e-9);
+        assert_eq!(frame_time(30000, 1001), Duration::from_secs_f64(1001.0 / 30000.0));
+        assert_eq!(frame_time(0, 1), Duration::from_secs(1) / 30);
+        assert_eq!(frame_time(30, 0), Duration::from_secs(1) / 30);
+        assert_eq!(frame_time(1, 10), Duration::from_secs(1));
+
+        let start = Instant::now();
+        let mut due = None;
+        assert_eq!(paced(&mut due, start, frame), 0, "the first frame is due at once");
+        assert_eq!(paced(&mut due, start, frame), 1);
+        assert_eq!(paced(&mut due, start + frame / 2, frame), 1);
+        assert_eq!(paced(&mut due, start + frame, frame), 0);
+        assert_eq!(paced(&mut due, start + frame, frame), 1);
+        // A late call shows one frame, then waits a whole frame again; it
+        // does not catch up with a burst.
+        assert_eq!(paced(&mut due, start + frame * 10, frame), 0);
+        assert_eq!(paced(&mut due, start + frame * 10, frame), 1);
+        assert_eq!(paced(&mut due, start + frame * 11, frame), 0);
+    }
+
     // The wrappers' state is global, so all of it in one test.
     #[test]
     fn skips_movies_and_passes_the_rest_through() {
@@ -365,13 +456,24 @@ mod tests {
         assert!(movies().as_ref().unwrap().is_empty());
 
         // With `all`, looping movies are skipped too (decided per movie,
-        // when it is first seen).
+        // when it is first seen); its first frame is due at once, the next
+        // one only a frame later, so the title's player does not spin.
         bind(Mode::All, dll, "BinkWait", dll_wait);
         let mut menu = movie(120, WILL_LOOP);
+        menu.frame_rate = 1;
         let menu_ptr: *mut Movie = &mut *menu;
         assert_eq!(wait(menu_ptr, 0, 0, 0), 0);
         assert_eq!(menu.frame_num, 120);
+        assert_eq!(wait(menu_ptr, 0, 0, 0), 1);
+        assert_eq!(wait(menu_ptr, 0, 0, 0), 1);
+        assert_eq!(CALLS.load(Ordering::Relaxed), 2);
         close(menu_ptr, 0, 0, 0);
+        // One that ends still never waits.
+        let mut logo = movie(60, 0);
+        let logo_ptr: *mut Movie = &mut *logo;
+        assert_eq!(wait(logo_ptr, 0, 0, 0), 0);
+        assert_eq!(wait(logo_ptr, 0, 0, 0), 0);
+        close(logo_ptr, 0, 0, 0);
         // A null handle (a failed open) goes to the DLL.
         assert_eq!(wait(std::ptr::null_mut(), 0, 0, 0), 7);
 

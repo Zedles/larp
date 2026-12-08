@@ -251,6 +251,38 @@ enum Source<'a> {
     Kept(PathBuf),
 }
 
+/// Link unchanged blobs first. Only the ones that could not be linked need
+/// room for another copy while the previous version is still committed.
+fn stage_kept(
+    staged: &Path,
+    blobs: &[(&str, Source<'_>)],
+    manifest_len: usize,
+    link: impl Fn(&Path, &Path) -> std::io::Result<()>,
+    free: impl FnOnce(&Path) -> u64,
+) -> std::io::Result<()> {
+    let mut needed = manifest_len as u64;
+    let mut copies = Vec::new();
+    for (i, (_, source)) in blobs.iter().enumerate() {
+        match source {
+            Source::Data(data) => needed = needed.saturating_add(data.len() as u64),
+            Source::Kept(from) => {
+                let to = staged.join(i.to_string());
+                if link(from, &to).is_err() {
+                    needed = needed.saturating_add(std::fs::metadata(from)?.len());
+                    copies.push((from, to));
+                }
+            }
+        }
+    }
+    if !copies.is_empty() && needed > free(staged) {
+        return Err(std::io::ErrorKind::StorageFull.into());
+    }
+    for (from, to) in copies {
+        std::fs::copy(from, to)?;
+    }
+    Ok(())
+}
+
 /// Writes version `number` of the container in `dir` and commits it.
 fn commit(
     dir: &Path,
@@ -269,19 +301,62 @@ fn commit(
         file.write_all(data)?;
         file.sync_all()
     };
+    let names: Vec<&str> = blobs.iter().map(|(n, _)| *n).collect();
+    let manifest = manifest(name, display, &names);
+    stage_kept(
+        &staged, blobs, manifest.len(),
+        |from, to| std::fs::hard_link(from, to), storage::disk_free,
+    )?;
     for (i, (_, source)) in blobs.iter().enumerate() {
-        let path = staged.join(i.to_string());
-        match source {
-            Source::Data(data) => write(path, data)?,
-            // Files are never changed in place, so sharing one is safe.
-            Source::Kept(from) => std::fs::hard_link(from, &path)
-                .or_else(|_| std::fs::copy(from, &path).map(drop))?,
+        if let Source::Data(data) = source {
+            write(staged.join(i.to_string()), data)?;
         }
     }
-    let names: Vec<&str> = blobs.iter().map(|(n, _)| *n).collect();
-    write(staged.join(MANIFEST), &manifest(name, display, &names))?;
+    write(staged.join(MANIFEST), &manifest)?;
     std::fs::rename(&staged, dir.join(format!("v{number}")))?;
     Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn save_copy_fallback_checks_all_unlinked_blobs_before_writing() {
+    let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let root = std::env::temp_dir().join(format!("larp-save-copy-{}-{unique}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let old = root.join("old");
+    std::fs::write(&old, b"keep").unwrap();
+    let blobs = [
+        ("new", Source::Data(b"123")),
+        ("first copy", Source::Kept(old.clone())),
+        ("linked", Source::Kept(old.clone())),
+        ("second copy", Source::Kept(old.clone())),
+    ];
+    let manifest_len = manifest("slot", "", &["new", "first copy", "linked", "second copy"]).len();
+    let link = |from: &Path, to: &Path| {
+        if to.ends_with("2") {
+            // Model a successful link even on filesystems without hard links.
+            std::fs::copy(from, to).map(drop)
+        } else {
+            Err(std::io::ErrorKind::Unsupported.into())
+        }
+    };
+    // The manifest, three new bytes and two four-byte copies need room.
+    // The successful link costs no additional blob data.
+    let needed = manifest_len as u64 + 3 + 4 + 4;
+    let staged = root.join("too-small");
+    std::fs::create_dir(&staged).unwrap();
+    let error = stage_kept(&staged, &blobs, manifest_len, link, |_| needed - 1).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::StorageFull);
+    assert!(!staged.join("1").exists() && !staged.join("3").exists());
+    assert_eq!(std::fs::read(&old).unwrap(), b"keep");
+
+    let staged = root.join("fits");
+    std::fs::create_dir(&staged).unwrap();
+    stage_kept(&staged, &blobs, manifest_len, link, |_| needed).unwrap();
+    for i in 1..=3 {
+        assert_eq!(std::fs::read(staged.join(i.to_string())).unwrap(), b"keep");
+    }
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// The containers under a provider's root, by exact name; containers in

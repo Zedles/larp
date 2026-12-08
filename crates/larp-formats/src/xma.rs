@@ -971,19 +971,14 @@ impl Decoder {
                 self.ch[c].out = [0.0; FRAME_SAMPLES + FRAME_SAMPLES / 2];
             }
         }
-        out.reserve(FRAME_SAMPLES * self.channels);
         if self.channels == 2 {
-            for (&l, &r) in self.ch[0].out[..FRAME_SAMPLES]
-                .iter()
-                .zip(&self.ch[1].out[..FRAME_SAMPLES])
-            {
-                out.push(to_i16(l));
-                out.push(to_i16(r));
-            }
+            push_pcm_stereo(
+                &self.ch[0].out[..FRAME_SAMPLES],
+                &self.ch[1].out[..FRAME_SAMPLES],
+                out,
+            );
         } else {
-            for &s in &self.ch[0].out[..FRAME_SAMPLES] {
-                out.push(to_i16(s));
-            }
+            push_pcm_mono(&self.ch[0].out[..FRAME_SAMPLES], out);
         }
         for c in 0..self.channels {
             self.ch[c].out.copy_within(FRAME_SAMPLES.., 0);
@@ -1521,9 +1516,36 @@ fn windows() -> &'static [Vec<f32>; 3] {
     WINDOWS.get_or_init(|| [sine_window(128), sine_window(256), sine_window(512)])
 }
 
+#[cfg(all(target_arch = "x86_64", test))]
+std::thread_local! {
+    static FORCE_SCALAR_AVX2: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn use_avx2() -> bool {
+    #[cfg(test)]
+    if FORCE_SCALAR_AVX2.with(std::cell::Cell::get) {
+        return false;
+    }
+    std::arch::is_x86_feature_detected!("avx2")
+}
+
 /// FFmpeg's `vector_fmul_window` in place: the first half of `block` holds
 /// the previous block's tail, the second half the current block's head.
 fn window_overlap(block: &mut [f32], window: &[f32]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if block.len() >= 16 && use_avx2() {
+            // SAFETY: runtime AVX2 feature check succeeded above.
+            unsafe { window_overlap_avx2(block, window) };
+            return;
+        }
+    }
+    window_overlap_scalar(block, window);
+}
+
+fn window_overlap_scalar(block: &mut [f32], window: &[f32]) {
     let len = block.len() / 2;
     let (b0, b1) = block[..len * 2].split_at_mut(len);
     let (w0, w1) = window[..len * 2].split_at(len);
@@ -1536,6 +1558,162 @@ fn window_overlap(block: &mut [f32], window: &[f32]) {
         let (a, b) = (*s0, *s1);
         *s0 = a * wj - b * wi;
         *s1 = a * wi + b * wj;
+    }
+}
+
+/// 8-wide AVX2 `window_overlap` using unfused IEEE-754 mul/add/sub so every
+/// output bit matches [`window_overlap_scalar`] exactly.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn window_overlap_avx2(block: &mut [f32], window: &[f32]) {
+    use std::arch::x86_64::{
+        _mm256_add_ps, _mm256_loadu_ps, _mm256_mul_ps, _mm256_permutevar8x32_ps,
+        _mm256_setr_epi32, _mm256_storeu_ps, _mm256_sub_ps,
+    };
+    let len = block.len() / 2;
+    let (b0, b1) = block[..len * 2].split_at_mut(len);
+    let (w0, w1) = window[..len * 2].split_at(len);
+    let mut i = 0usize;
+    while i + 8 <= len {
+        let rev_off = len - 8 - i;
+        // SAFETY: `i + 8 <= len` and `rev_off + 8 <= len`; unaligned AVX2 loads/stores permit arbitrary alignment.
+        unsafe {
+            let rev = _mm256_setr_epi32(7, 6, 5, 4, 3, 2, 1, 0);
+            let a = _mm256_loadu_ps(b0.as_ptr().add(i));
+            let b = _mm256_permutevar8x32_ps(_mm256_loadu_ps(b1.as_ptr().add(rev_off)), rev);
+            let wi = _mm256_loadu_ps(w0.as_ptr().add(i));
+            let wj = _mm256_permutevar8x32_ps(_mm256_loadu_ps(w1.as_ptr().add(rev_off)), rev);
+            let out0 = _mm256_sub_ps(_mm256_mul_ps(a, wj), _mm256_mul_ps(b, wi));
+            let out1 = _mm256_add_ps(_mm256_mul_ps(a, wi), _mm256_mul_ps(b, wj));
+            _mm256_storeu_ps(b0.as_mut_ptr().add(i), out0);
+            _mm256_storeu_ps(
+                b1.as_mut_ptr().add(rev_off),
+                _mm256_permutevar8x32_ps(out1, rev),
+            );
+        }
+        i += 8;
+    }
+    for k in i..len {
+        let j = len - 1 - k;
+        let (a, b) = (b0[k], b1[j]);
+        let (wi, wj) = (w0[k], w1[j]);
+        b0[k] = a * wj - b * wi;
+        b1[j] = a * wi + b * wj;
+    }
+}
+
+fn push_pcm_mono(src: &[f32], out: &mut Vec<i16>) {
+    out.reserve(src.len());
+    #[cfg(target_arch = "x86_64")]
+    {
+        if src.len() >= 16 && use_avx2() {
+            // SAFETY: runtime AVX2 feature check succeeded above.
+            unsafe { push_pcm_mono_avx2(src, out) };
+            return;
+        }
+    }
+    for &s in src {
+        out.push(to_i16(s));
+    }
+}
+
+fn push_pcm_stereo(left: &[f32], right: &[f32], out: &mut Vec<i16>) {
+    let len = left.len().min(right.len());
+    out.reserve(len * 2);
+    #[cfg(target_arch = "x86_64")]
+    {
+        if len >= 8 && use_avx2() {
+            // SAFETY: runtime AVX2 feature check succeeded above.
+            unsafe { push_pcm_stereo_avx2(left, right, out) };
+            return;
+        }
+    }
+    for (&l, &r) in left[..len].iter().zip(&right[..len]) {
+        out.push(to_i16(l));
+        out.push(to_i16(r));
+    }
+}
+
+/// Converts 8 `f32` PCM samples to `i32` in `[-32768, 32767]` matching scalar
+/// [`to_i16`] bit-for-bit, including ties-away-from-zero rounding, `±Inf`
+/// saturation, and `NaN -> 0`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn pcm_to_i32_avx2(v: std::arch::x86_64::__m256) -> std::arch::x86_64::__m256i {
+    use std::arch::x86_64::{
+        _CMP_ORD_Q, _mm256_add_ps, _mm256_and_ps, _mm256_cmp_ps, _mm256_cvttps_epi32,
+        _mm256_max_ps, _mm256_min_ps, _mm256_mul_ps, _mm256_or_ps, _mm256_set1_ps,
+    };
+    let scale = _mm256_set1_ps(32768.0);
+    let lo_bound = _mm256_set1_ps(-32768.0);
+    let hi_bound = _mm256_set1_ps(32767.0);
+    let sign_mask = _mm256_set1_ps(-0.0);
+    // Largest f32 strictly below 0.5: `trunc(c + copysign(0x3effffff, c))` matches
+    // `f32::round` (ties away from zero) for every finite `c` in `[-32768.0, 32767.0]`.
+    let half_down = _mm256_set1_ps(f32::from_bits(0x3eff_ffff));
+    let scaled = _mm256_mul_ps(v, scale);
+    let clamped = _mm256_max_ps(_mm256_min_ps(scaled, hi_bound), lo_bound);
+    let rounded = _mm256_add_ps(clamped, _mm256_or_ps(_mm256_and_ps(clamped, sign_mask), half_down));
+    let non_nan = _mm256_cmp_ps::<_CMP_ORD_Q>(v, v);
+    _mm256_cvttps_epi32(_mm256_and_ps(rounded, non_nan))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn push_pcm_mono_avx2(src: &[f32], out: &mut Vec<i16>) {
+    use std::arch::x86_64::{
+        __m256i, _mm256_loadu_ps, _mm256_packs_epi32, _mm256_permute4x64_epi64,
+        _mm256_storeu_si256,
+    };
+    let len = src.len();
+    let base = out.len();
+    let mut i = 0usize;
+    while i + 16 <= len {
+        // SAFETY: `i + 16 <= len` and caller reserved `base + len` `i16` elements in `out`.
+        unsafe {
+            let a = pcm_to_i32_avx2(_mm256_loadu_ps(src.as_ptr().add(i)));
+            let b = pcm_to_i32_avx2(_mm256_loadu_ps(src.as_ptr().add(i + 8)));
+            let packed = _mm256_packs_epi32(a, b);
+            let ordered = _mm256_permute4x64_epi64::<0xD8>(packed);
+            _mm256_storeu_si256(out.as_mut_ptr().add(base + i).cast::<__m256i>(), ordered);
+        }
+        i += 16;
+    }
+    // SAFETY: `i` initialized `i16` elements were written starting at `base`.
+    unsafe { out.set_len(base + i) };
+    for &s in &src[i..] {
+        out.push(to_i16(s));
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn push_pcm_stereo_avx2(left: &[f32], right: &[f32], out: &mut Vec<i16>) {
+    use std::arch::x86_64::{
+        __m256i, _mm256_loadu_ps, _mm256_packs_epi32, _mm256_storeu_si256, _mm256_unpackhi_epi32,
+        _mm256_unpacklo_epi32,
+    };
+    let len = left.len().min(right.len());
+    let base = out.len();
+    let mut i = 0usize;
+    while i + 8 <= len {
+        // SAFETY: `i + 8 <= len` and caller reserved `base + len * 2` `i16` elements in `out`.
+        unsafe {
+            let lv = pcm_to_i32_avx2(_mm256_loadu_ps(left.as_ptr().add(i)));
+            let rv = pcm_to_i32_avx2(_mm256_loadu_ps(right.as_ptr().add(i)));
+            let lo = _mm256_unpacklo_epi32(lv, rv);
+            let hi = _mm256_unpackhi_epi32(lv, rv);
+            let packed = _mm256_packs_epi32(lo, hi);
+            _mm256_storeu_si256(out.as_mut_ptr().add(base + i * 2).cast::<__m256i>(), packed);
+        }
+        i += 8;
+    }
+    // SAFETY: `i * 2` initialized `i16` elements were written starting at `base`.
+    unsafe { out.set_len(base + i * 2) };
+    for (&l, &r) in left[i..len].iter().zip(&right[i..len]) {
+        out.push(to_i16(l));
+        out.push(to_i16(r));
     }
 }
 
@@ -2563,5 +2741,280 @@ mod tests {
 
         assert_eq!(next_frame(&data, HEADER_BITS + 64, HEADER_BITS + 104), None);
         assert_eq!(read_frame(&data, HEADER_BITS + 64).unwrap().next, None);
+    }
+
+    /// Builds a valid single-subframe (512-sample) mono or stereo XMA2 frame
+    /// with non-zero Huffman coefficients so `Decoder::decode` exercises bit
+    /// parsing, scale factors, VLC decode, dequant, IMDCT, `window_overlap`,
+    /// and PCM output end-to-end.
+    #[cfg(target_arch = "x86_64")]
+    fn synthetic_valid_frame(channels: usize) -> (Vec<u8>, usize) {
+        let c = codes();
+        let mut frame = vec![0u8; 256];
+        let mut bw = 0usize;
+        let put_at = |buf: &mut [u8], pos: &mut usize, bits: u32, n: u32| {
+            set_bits(buf, *pos, n, bits);
+            *pos += n as usize;
+        };
+        put_at(&mut frame, &mut bw, 0, LENGTH_BITS);
+        put_at(&mut frame, &mut bw, 1, 1); // fixed
+        put_at(&mut frame, &mut bw, 0, 1); // single 512-sample subframe
+        if channels > 1 {
+            put_at(&mut frame, &mut bw, 0, 1); // no post-processing transform
+        }
+        put_at(&mut frame, &mut bw, 0, 8); // drc
+        put_at(&mut frame, &mut bw, 0, 1); // trim
+        put_at(&mut frame, &mut bw, 0, 1); // ext fill
+        put_at(&mut frame, &mut bw, 0, 1); // reserved = 0
+        if channels > 1 {
+            put_at(&mut frame, &mut bw, 0, 1); // channel_transform: valid
+            put_at(&mut frame, &mut bw, 1, 1); // no transform (1, 0)
+            put_at(&mut frame, &mut bw, 0, 1);
+        }
+        for _ in 0..channels {
+            put_at(&mut frame, &mut bw, 1, 1); // transmit_coefs = true
+        }
+        put_at(&mut frame, &mut bw, 1, 1); // transmit_num_vec_coeffs = true
+        let vec_bits = log2(FRAME_SAMPLES.div_ceil(4)) + 1;
+        for _ in 0..channels {
+            put_at(&mut frame, &mut bw, 0, vec_bits); // num_vec_coeffs = 0
+        }
+        put_at(&mut frame, &mut bw, 20, 6); // quant_step delta = +20
+        if channels > 1 {
+            put_at(&mut frame, &mut bw, 0, 3); // modifier_len = 0
+            for _ in 0..channels {
+                put_at(&mut frame, &mut bw, 0, 1); // no per-channel modifier
+            }
+        }
+        let dec = Decoder::new(channels, 48_000);
+        let bands = dec.num_sfb[0];
+        for _ in 0..channels {
+            put_at(&mut frame, &mut bw, 0, 2); // sf step = 1
+            for _ in 0..bands {
+                put_at(&mut frame, &mut bw, 1, 1); // delta = 0
+            }
+        }
+        let &(c0_nz, c0_nz_len, _) = c.coef[0].codes.iter().find(|c| c.2 == 2).unwrap();
+        let &(c0_end, c0_end_len, _) = c.coef[0].codes.iter().find(|c| c.2 == 1).unwrap();
+        for ch in 0..channels {
+            put_at(&mut frame, &mut bw, 0, 1); // table = 0
+            for k in 0..16u32 {
+                put_at(&mut frame, &mut bw, c0_nz >> (32 - c0_nz_len), c0_nz_len as u32);
+                put_at(&mut frame, &mut bw, (k + ch as u32) & 1, 1); // alternating sign
+            }
+            put_at(&mut frame, &mut bw, c0_end >> (32 - c0_end_len), c0_end_len as u32);
+        }
+        let total_bits = bw + 8;
+        set_bits(&mut frame, 0, LENGTH_BITS, total_bits as u32);
+        frame.truncate(total_bits.div_ceil(8));
+        (frame, total_bits)
+    }
+
+    #[test]
+    fn avx2_window_overlap_and_pcm_match_scalar() {
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx2") {
+            let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+            let mut next_f32 = || {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                (((seed >> 33) as i32) as f32) / (i32::MAX as f32) * 1.25
+            };
+
+            for n in [16usize, 22, 128, 256, 512] {
+                let mut block_s: Vec<f32> = (0..n).map(|_| next_f32()).collect();
+                let mut block_v = block_s.clone();
+                let win: Vec<f32> = (0..n).map(|_| next_f32()).collect();
+                window_overlap_scalar(&mut block_s, &win);
+                // SAFETY: runtime AVX2 feature check succeeded above.
+                unsafe { window_overlap_avx2(&mut block_v, &win) };
+                for i in 0..n {
+                    assert_eq!(block_s[i].to_bits(), block_v[i].to_bits(), "window bits n={n} i={i}");
+                }
+            }
+
+            for n in [8usize, 16, 23, FRAME_SAMPLES] {
+                let mut left: Vec<f32> = (0..n).map(|_| next_f32()).collect();
+                let mut right: Vec<f32> = (0..n).map(|_| next_f32()).collect();
+                left[0] = -2.0;
+                left[1] = 2.0;
+                left[2] = f32::NAN;
+                left[3] = f32::INFINITY;
+                left[4] = f32::NEG_INFINITY;
+                left[5] = 0.5 / 32768.0;
+                left[6] = -0.5 / 32768.0;
+                left[7] = 1.5 / 32768.0;
+                right[0] = -1.0;
+                right[1] = 1.0;
+                right[2] = f32::NAN;
+                right[3] = -1.5 / 32768.0;
+
+                let mut mono_s = vec![42i16];
+                let mut mono_v = vec![42i16];
+                for &s in &left {
+                    mono_s.push(to_i16(s));
+                }
+                mono_v.reserve(left.len());
+                // SAFETY: runtime AVX2 feature check succeeded above and capacity is reserved.
+                unsafe { push_pcm_mono_avx2(&left, &mut mono_v) };
+                assert_eq!(mono_s, mono_v, "mono exact mismatch n={n}");
+
+                let mut stereo_s = vec![-7i16];
+                let mut stereo_v = vec![-7i16];
+                for (&l, &r) in left.iter().zip(&right) {
+                    stereo_s.push(to_i16(l));
+                    stereo_s.push(to_i16(r));
+                }
+                stereo_v.reserve(left.len() * 2);
+                // SAFETY: runtime AVX2 feature check succeeded above and capacity is reserved.
+                unsafe { push_pcm_stereo_avx2(&left, &right, &mut stereo_v) };
+                assert_eq!(stereo_s, stereo_v, "stereo exact mismatch n={n}");
+            }
+        }
+    }
+
+    #[test]
+    fn decoder_avx2_matches_scalar_end_to_end() {
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx2") {
+            for channels in [1usize, 2] {
+                let (frame, bits) = synthetic_valid_frame(channels);
+                let mut dec_s = Decoder::new(channels, 48_000);
+                let mut dec_v = Decoder::new(channels, 48_000);
+                let mut pcm_s = Vec::new();
+                let mut pcm_v = Vec::new();
+                for _ in 0..4 {
+                    FORCE_SCALAR_AVX2.with(|f| f.set(true));
+                    let res_s = dec_s.decode(&frame, bits, &mut pcm_s);
+                    FORCE_SCALAR_AVX2.with(|f| f.set(false));
+                    let res_v = dec_v.decode(&frame, bits, &mut pcm_v);
+                    assert!(res_s.is_ok(), "scalar decode failed (ch={channels}): {res_s:?}");
+                    assert!(res_v.is_ok(), "avx2 decode failed (ch={channels}): {res_v:?}");
+                }
+                assert_eq!(pcm_s, pcm_v, "end-to-end PCM mismatch (ch={channels})");
+                assert!(pcm_v.iter().any(|&s| s != 0), "expected non-zero PCM (ch={channels})");
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "manual release benchmark: cargo test -p larp-formats --release -- --ignored xma_avx2_vs_scalar_bench --nocapture"]
+    fn xma_avx2_vs_scalar_bench() {
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx2") {
+            let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+            let mut next_f32 = || {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                (((seed >> 33) as i32) as f32) / (i32::MAX as f32) * 0.9
+            };
+            let src_l: Vec<f32> = (0..FRAME_SAMPLES).map(|_| next_f32()).collect();
+            let src_r: Vec<f32> = (0..FRAME_SAMPLES).map(|_| next_f32()).collect();
+            let win = &windows()[2];
+            let (mono_frame, mono_bits) = synthetic_valid_frame(1);
+            let (stereo_frame, stereo_bits) = synthetic_valid_frame(2);
+            const ITERS: usize = 20_000;
+            const ROUNDS: usize = 5;
+
+            let median = |mut v: [f64; ROUNDS]| {
+                v.sort_by(|a, b| a.total_cmp(b));
+                v[ROUNDS / 2]
+            };
+
+            let mut kern_mono_s = [0.0; ROUNDS];
+            let mut kern_mono_v = [0.0; ROUNDS];
+            let mut kern_stereo_s = [0.0; ROUNDS];
+            let mut kern_stereo_v = [0.0; ROUNDS];
+            let mut e2e_mono_s = [0.0; ROUNDS];
+            let mut e2e_mono_v = [0.0; ROUNDS];
+            let mut e2e_stereo_s = [0.0; ROUNDS];
+            let mut e2e_stereo_v = [0.0; ROUNDS];
+            let mut buf_l = [0.0f32; FRAME_SAMPLES];
+            let mut buf_r = [0.0f32; FRAME_SAMPLES];
+            let mut pcm = Vec::with_capacity(FRAME_SAMPLES * 2);
+
+            for r in 0..ROUNDS {
+                let run_kern_mono = |force_scalar: bool, buf: &mut [f32; FRAME_SAMPLES], out: &mut Vec<i16>| {
+                    FORCE_SCALAR_AVX2.with(|f| f.set(force_scalar));
+                    let t0 = std::time::Instant::now();
+                    for _ in 0..ITERS {
+                        buf.copy_from_slice(std::hint::black_box(&src_l));
+                        window_overlap(buf, win);
+                        out.clear();
+                        push_pcm_mono(buf, out);
+                        std::hint::black_box(out[0]);
+                    }
+                    let us = t0.elapsed().as_secs_f64() * 1e6 / ITERS as f64;
+                    FORCE_SCALAR_AVX2.with(|f| f.set(false));
+                    us
+                };
+                let run_kern_stereo =
+                    |force_scalar: bool,
+                     bl: &mut [f32; FRAME_SAMPLES],
+                     br: &mut [f32; FRAME_SAMPLES],
+                     out: &mut Vec<i16>| {
+                        FORCE_SCALAR_AVX2.with(|f| f.set(force_scalar));
+                        let t0 = std::time::Instant::now();
+                        for _ in 0..ITERS {
+                            bl.copy_from_slice(std::hint::black_box(&src_l));
+                            br.copy_from_slice(std::hint::black_box(&src_r));
+                            window_overlap(bl, win);
+                            window_overlap(br, win);
+                            out.clear();
+                            push_pcm_stereo(bl, br, out);
+                            std::hint::black_box(out[0]);
+                        }
+                        let us = t0.elapsed().as_secs_f64() * 1e6 / ITERS as f64;
+                        FORCE_SCALAR_AVX2.with(|f| f.set(false));
+                        us
+                    };
+                let run_e2e = |channels: usize, frame: &[u8], bits: usize, force_scalar: bool, out: &mut Vec<i16>| {
+                    FORCE_SCALAR_AVX2.with(|f| f.set(force_scalar));
+                    let mut dec = Decoder::new(channels, 48_000);
+                    let t0 = std::time::Instant::now();
+                    for _ in 0..ITERS {
+                        out.clear();
+                        let res = dec.decode(std::hint::black_box(frame), bits, out);
+                        debug_assert!(res.is_ok());
+                        std::hint::black_box(out[0]);
+                    }
+                    let us = t0.elapsed().as_secs_f64() * 1e6 / ITERS as f64;
+                    FORCE_SCALAR_AVX2.with(|f| f.set(false));
+                    us
+                };
+
+                if r % 2 == 0 {
+                    kern_mono_s[r] = run_kern_mono(true, &mut buf_l, &mut pcm);
+                    kern_mono_v[r] = run_kern_mono(false, &mut buf_l, &mut pcm);
+                    kern_stereo_s[r] = run_kern_stereo(true, &mut buf_l, &mut buf_r, &mut pcm);
+                    kern_stereo_v[r] = run_kern_stereo(false, &mut buf_l, &mut buf_r, &mut pcm);
+                    e2e_mono_s[r] = run_e2e(1, &mono_frame, mono_bits, true, &mut pcm);
+                    e2e_mono_v[r] = run_e2e(1, &mono_frame, mono_bits, false, &mut pcm);
+                    e2e_stereo_s[r] = run_e2e(2, &stereo_frame, stereo_bits, true, &mut pcm);
+                    e2e_stereo_v[r] = run_e2e(2, &stereo_frame, stereo_bits, false, &mut pcm);
+                } else {
+                    kern_mono_v[r] = run_kern_mono(false, &mut buf_l, &mut pcm);
+                    kern_mono_s[r] = run_kern_mono(true, &mut buf_l, &mut pcm);
+                    kern_stereo_v[r] = run_kern_stereo(false, &mut buf_l, &mut buf_r, &mut pcm);
+                    kern_stereo_s[r] = run_kern_stereo(true, &mut buf_l, &mut buf_r, &mut pcm);
+                    e2e_mono_v[r] = run_e2e(1, &mono_frame, mono_bits, false, &mut pcm);
+                    e2e_mono_s[r] = run_e2e(1, &mono_frame, mono_bits, true, &mut pcm);
+                    e2e_stereo_v[r] = run_e2e(2, &stereo_frame, stereo_bits, false, &mut pcm);
+                    e2e_stereo_s[r] = run_e2e(2, &stereo_frame, stereo_bits, true, &mut pcm);
+                }
+            }
+            let (kms, kmv) = (median(kern_mono_s), median(kern_mono_v));
+            let (kss, ksv) = (median(kern_stereo_s), median(kern_stereo_v));
+            let (ems, emv) = (median(e2e_mono_s), median(e2e_mono_v));
+            let (ess, esv) = (median(e2e_stereo_s), median(e2e_stereo_v));
+            eprintln!(
+                "XMA2 overlap+PCM (median {ROUNDS}x{ITERS}): mono scalar={kms:.2} us, avx2={kmv:.2} us ({:.2}x); stereo scalar={kss:.2} us, avx2={ksv:.2} us ({:.2}x)",
+                kms / kmv,
+                kss / ksv
+            );
+            eprintln!(
+                "XMA2 Decoder::decode end-to-end 512-sample frame (median {ROUNDS}x{ITERS}): mono scalar={ems:.2} us, avx2={emv:.2} us ({:.2}x); stereo scalar={ess:.2} us, avx2={esv:.2} us ({:.2}x)",
+                ems / emv,
+                ess / esv
+            );
+        }
     }
 }

@@ -45,6 +45,10 @@ pub fn run(
     ));
     let images = cfg.cache_subdir("images")?;
     larp_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?, pipelines_dir(&cfg, &settings)?);
+    // Every shader of the title's archive, translated once it has its input.
+    if let Some(dir) = exe.parent() {
+        larp_hle::modules::d3d12x::shader_warm::use_archive(dir.join("shaders.rpf"), cfg.cache_subdir("shader-warm")?);
+    }
     // Our replacement shaders, before the title starts.
     larp_hle::modules::d3d12x::shader_replace::open().map_err(anyhow::Error::msg)?;
     // DirectStorage's decoded results, beside the translations.
@@ -140,36 +144,59 @@ pub fn run(
 
     // Native PlayStation button prompts (Cross / Circle / Square / Triangle / L1-R2 / Touchpad)
     // and PC Keyboard key-cap prompts:
-    //   LARP_PROMPTS=auto (default), chosen once at start:
-    //     LARP_CONTROLS=mnk                      -> keyboard key caps
-    //     a DualSense/DS4 pad is connected       -> PlayStation prompts
-    //     LARP_CONTROLS=pad, or an XInput pad    -> stock Xbox prompts
-    //     no controller at all                   -> keyboard key caps
+    //   LARP_PROMPTS=auto (default):
+    //     LARP_CONTROLS=auto: follow the last device used, prompts already on
+    //       screen included (key caps after a key or the mouse; PlayStation
+    //       symbols after a DualSense/DS4; stock Xbox prompts after another
+    //       pad). Until anything is used, as below.
+    //     otherwise, chosen once at start:
+    //       LARP_CONTROLS=mnk                      -> keyboard key caps
+    //       a DualSense/DS4 pad is connected       -> PlayStation prompts
+    //       LARP_CONTROLS=pad, or an XInput pad    -> stock Xbox prompts
+    //       no controller at all                   -> keyboard key caps
     //   LARP_PROMPTS=playstation|ps|dualsense: force PlayStation prompts
     //   LARP_PROMPTS=keys|keycaps|keyboard|kb: force PC keyboard key-cap prompts
     //   LARP_PROMPTS=xbox: keep stock Xbox prompts
     {
-        let style = match prompts_asked(std::env::var_os("LARP_PROMPTS").as_deref()) {
+        use larp_game::prompts::Style;
+        let asked = prompts_asked(std::env::var_os("LARP_PROMPTS").as_deref());
+        let at_start = match asked {
             PromptsAsked::Auto => auto_prompt_style(),
             PromptsAsked::Xbox => None,
             PromptsAsked::Forced(style) => Some(style),
         };
-        if let Some(style) = style {
-            let label = match style {
-                larp_game::prompts::Style::PlayStation => "PlayStation symbols",
-                larp_game::prompts::Style::KeyCaps => "Keyboard key caps",
-            };
-            
-            if style == larp_game::prompts::Style::KeyCaps
+        let live = asked == PromptsAsked::Auto
+            && larp_hle::modules::gameinput::mouse::controls_mode()
+                == larp_hle::modules::gameinput::mouse::ControlsMode::Auto;
+        let plan: Option<(Vec<Style>, larp_game::prompts::hook::Pick, &str)> = if live {
+            Some((
+                vec![Style::KeyCaps, Style::PlayStation],
+                Box::new(move || {
+                    follow_last_input(larp_hle::modules::gameinput::last_input(), at_start)
+                }),
+                "Following the last device used",
+            ))
+        } else {
+            at_start.map(|style| {
+                let label = match style {
+                    Style::PlayStation => "PlayStation symbols",
+                    Style::KeyCaps => "Keyboard key caps",
+                };
+                let pick: larp_game::prompts::hook::Pick = Box::new(move || Some(style));
+                (vec![style], pick, label)
+            })
+        };
+        if let Some((styles, pick, label)) = plan {
+            if styles.contains(&Style::KeyCaps)
                 && larp_hle::modules::gameinput::mouse::mnk_enabled()
             {
                 larp_game::prompts::use_bound_keys(
                     larp_hle::modules::gameinput::mouse::bound_keys(),
                 );
             }
-            
+
             if let Some(b) = build {
-                match unsafe { larp_game::prompts::hook::install(&image, b.key_prompts, style) } {
+                match unsafe { larp_game::prompts::hook::install(&image, b.key_prompts, styles, pick) } {
                     Ok(()) => println!("prompts        {label}: hook placed"),
                     Err(refused) => println!("prompts        {label}: {refused}"),
                 }
@@ -256,6 +283,10 @@ pub fn run(
     crate::hooks::settings(&hash, image.base());
     crate::hooks::lod_scale(&hash, image.base());
     crate::hooks::first_person(&hash, image.base());
+    crate::hooks::turn_limit(&hash, image.base());
+    // The vignette switch (F10), before the title runs.
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::screenfx::install(&hash, image.base()) };
     crate::hooks::rain_height_range(&hash, image.base());
     // The mouse on the world map (build 1.0.2.1 only), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
@@ -287,6 +318,12 @@ pub fn run(
     // Start only after setup succeeds, immediately before title code can run.
     // The guard joins its worker before the mapped image is released.
     let _title_watchdog = quiet_title_watchdog(image.base(), &original_hash);
+    // As on the console, the host's screen stays on for the whole session
+    // (loading screens, pause menus, cutscenes); `LARP_KEEP_DISPLAY=0`
+    // leaves the host's screen timeout in control.
+    let _display_awake =
+        keep_display_on(std::env::var_os("LARP_KEEP_DISPLAY").as_deref())
+            .then(larp_gpu::power::acquire);
     // SAFETY: imports are bound; from here on we run title code.
     let main =
         unsafe { image.clone().spawn_main(dlls, larp_hle::modules::placement::title_thread)? };
@@ -350,6 +387,43 @@ fn keep_graphics_pipelines(env: Option<&std::ffi::OsStr>, setting: Option<&str>)
             );
             false
         }
+    }
+}
+
+/// Whether the host's screen is kept on for the title session: on unless
+/// `LARP_KEEP_DISPLAY` is set to `0` (read trimmed, as the other `LARP_`
+/// switches). Any value but `0` keeps the display on; an unrecognized one
+/// is said once.
+fn keep_display_on(env: Option<&std::ffi::OsStr>) -> bool {
+    let Some(value) = env else {
+        return true;
+    };
+    match value.to_str().map(str::trim) {
+        Some("0") => false,
+        _ => {
+            if !matches!(value.to_str().map(str::trim), Some("1")) {
+                tracing::warn!(
+                    value = ?value,
+                    "LARP_KEEP_DISPLAY: not 0 or 1, the display is kept on"
+                );
+            }
+            true
+        }
+    }
+}
+
+#[cfg(test)]
+mod keep_display_tests {
+    use super::keep_display_on;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn the_display_is_kept_on_except_an_explicit_zero() {
+        assert!(keep_display_on(None));
+        assert!(keep_display_on(Some(OsStr::new("1"))));
+        assert!(!keep_display_on(Some(OsStr::new("0"))));
+        assert!(!keep_display_on(Some(OsStr::new("0 "))), "trimmed, as the others");
+        assert!(keep_display_on(Some(OsStr::new("on"))));
     }
 }
 
@@ -753,6 +827,26 @@ fn auto_prompt_style() -> Option<larp_game::prompts::Style> {
     style
 }
 
+/// What `LARP_PROMPTS=auto` shows under `LARP_CONTROLS=auto` for the last
+/// device used: key caps for the keyboard and mouse, PlayStation symbols for
+/// a native DualSense/DS4, and for another pad (XInput or SDL, which do not
+/// say what it is) PlayStation symbols when a PlayStation pad was there at
+/// start, else the stock Xbox prompts (`None`). `at_start` until anything is
+/// used.
+fn follow_last_input(
+    last: Option<larp_hle::modules::gameinput::LastInput>,
+    at_start: Option<larp_game::prompts::Style>,
+) -> Option<larp_game::prompts::Style> {
+    use larp_game::prompts::Style;
+    use larp_hle::modules::gameinput::LastInput;
+    match last {
+        None => at_start,
+        Some(LastInput::KeyboardMouse) => Some(Style::KeyCaps),
+        Some(LastInput::PlayStationPad) => Some(Style::PlayStation),
+        Some(LastInput::Pad) => (at_start == Some(Style::PlayStation)).then_some(Style::PlayStation),
+    }
+}
+
 /// [`auto_prompt_style`]'s choice; the pad checks are asked only when needed
 /// (an empty XInput slot is slow to answer).
 fn pick_prompt_style(
@@ -775,7 +869,8 @@ fn pick_prompt_style(
 
 #[cfg(test)]
 mod prompt_style_tests {
-    use super::{PromptsAsked, pick_prompt_style, prompts_asked};
+    use super::{PromptsAsked, follow_last_input, pick_prompt_style, prompts_asked};
+    use larp_hle::modules::gameinput::LastInput;
     use larp_game::prompts::Style;
     use larp_hle::modules::gameinput::mouse::ControlsMode;
     use std::ffi::OsStr;
@@ -817,6 +912,30 @@ mod prompt_style_tests {
     fn xbox_pad_or_pad_mode_keeps_xbox_prompts() {
         assert_eq!(pick_prompt_style(ControlsMode::Auto, || false, || true), None);
         assert_eq!(pick_prompt_style(ControlsMode::Pad, || false, || false), None);
+    }
+
+    #[test]
+    fn auto_prompts_follow_the_last_device_used() {
+        for at_start in [None, Some(Style::KeyCaps), Some(Style::PlayStation)] {
+            assert_eq!(follow_last_input(None, at_start), at_start, "nothing used yet");
+            assert_eq!(
+                follow_last_input(Some(LastInput::KeyboardMouse), at_start),
+                Some(Style::KeyCaps),
+                "{at_start:?}"
+            );
+            assert_eq!(
+                follow_last_input(Some(LastInput::PlayStationPad), at_start),
+                Some(Style::PlayStation),
+                "{at_start:?}"
+            );
+        }
+        // Started on key caps with no pad, then picked up an Xbox pad.
+        assert_eq!(follow_last_input(Some(LastInput::Pad), Some(Style::KeyCaps)), None);
+        assert_eq!(follow_last_input(Some(LastInput::Pad), None), None);
+        assert_eq!(
+            follow_last_input(Some(LastInput::Pad), Some(Style::PlayStation)),
+            Some(Style::PlayStation)
+        );
     }
 
     #[test]

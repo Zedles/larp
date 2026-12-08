@@ -299,7 +299,7 @@ pub(super) fn current(s: &State, i: usize) -> usize {
 
 /// The value an option has when the file has none: the first, but for the panels' size, whose
 /// default (100 %) is in the middle so that smaller sizes come before it.
-fn default_of(o: &Start) -> usize {
+pub(super) fn default_of(o: &Start) -> usize {
     if o.key == "panel_scale" { o.values.iter().position(|(v, _)| *v == "100").unwrap_or(0) } else { 0 }
 }
 
@@ -337,6 +337,16 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
                 println!("settings       menu: controls.ini not written ({e})");
             }
         }
+    }
+    if o.key == "controls" {
+        let mode = crate::modules::gameinput::mouse::ControlsMode::parse(value)
+            .unwrap_or(crate::modules::gameinput::mouse::ControlsMode::Auto);
+        crate::modules::gameinput::mouse::set_controls_mode_live(mode);
+        println!(
+            "settings       menu: controls -> {} (live; button icons update on restart)",
+            name(o.values[to].1)
+        );
+        return;
     }
     if o.key.starts_with("panel_") {
         // At once: the panels read it at their next painting.
@@ -437,20 +447,30 @@ pub(super) fn apply_performance_preset(s: &mut State) {
     }
 
     if !had_backup {
-        for &(index, key, _) in &targets {
-            let opt = &s.opts[index];
-            let previous = opt.wanted.map_or_else(
-                || "default".to_owned(),
-                |i| opt.def.choices[i].text.to_owned(),
-            );
-            menu::set_value(s, &performance_backup_key(key), Some(&previous));
-        }
-        menu::set_value(s, PERFORMANCE_BACKUP_MARKER, Some("1"));
+        let backups: Vec<(String, String)> = targets
+            .iter()
+            .map(|&(index, key, _)| {
+                let opt = &s.opts[index];
+                let previous = opt.wanted.map_or_else(
+                    || "default".to_owned(),
+                    |i| opt.def.choices[i].text.to_owned(),
+                );
+                (performance_backup_key(key), previous)
+            })
+            .collect();
+        let mut updates: Vec<(&str, Option<&str>)> = backups
+            .iter()
+            .map(|(k, v)| (k.as_str(), Some(v.as_str())))
+            .collect();
+        updates.push((PERFORMANCE_BACKUP_MARKER, Some("1")));
+        menu::set_values(s, &updates);
     }
 
-    for (index, _, value) in targets {
-        menu::change(s, index, value);
-    }
+    let changes: Vec<(usize, super::Pick)> = targets
+        .into_iter()
+        .map(|(index, _, value)| (index, value))
+        .collect();
+    menu::change_many(s, &changes);
     s.menu.note = Some(larp_core::i18n::text("look.preset.performance.applied").to_owned());
 }
 
@@ -470,13 +490,17 @@ pub(super) fn restore_performance_preset(s: &mut State) {
         })
         .collect();
 
-    for (index, value) in previous {
-        menu::change(s, index, value);
-    }
-    for &(key, _) in PERFORMANCE_SETTINGS {
-        menu::set_value(s, &performance_backup_key(key), None);
-    }
-    menu::set_value(s, PERFORMANCE_BACKUP_MARKER, None);
+    menu::change_many(s, &previous);
+    let clear_keys: Vec<String> = PERFORMANCE_SETTINGS
+        .iter()
+        .map(|&(key, _)| performance_backup_key(key))
+        .collect();
+    let mut clears: Vec<(&str, Option<&str>)> = clear_keys
+        .iter()
+        .map(|k| (k.as_str(), None))
+        .collect();
+    clears.push((PERFORMANCE_BACKUP_MARKER, None));
+    menu::set_values(s, &clears);
     s.menu.note = Some(larp_core::i18n::text("look.preset.performance.restored").to_owned());
 }
 
@@ -492,19 +516,39 @@ pub(super) fn toggle_performance_preset(s: &mut State) {
 
 /// Starts larp again with the same command line and ends this run. The
 /// variables `larp run` set from the menu's file are left out, so the new
-/// run reads that file again. False if the new run could not be started.
+/// run reads that file again. False if the new run could not be started:
+/// this run goes on, and nothing of its end (the pipelines' save) is done.
 pub(super) fn restart() -> bool {
+    restart_with(crate::modules::lifecycle::spawn_after_us, || {
+        crate::modules::gameinput::shutdown();
+        larp_gpu::pipeline::save_pipeline_cache_within(std::time::Duration::from_secs(20));
+        std::process::exit(0);
+    })
+}
+
+/// [`restart`] with the new run's start (`spawn`) and this run's end
+/// (`end`, which does not return) given. `end` runs only once the new run
+/// has started, so a restart that fails leaves the pipelines' save to a
+/// later exit.
+fn restart_with(
+    spawn: impl FnOnce(std::process::Command) -> std::io::Result<std::process::Child>,
+    end: impl FnOnce(),
+) -> bool {
     let Ok(exe) = std::env::current_exe() else { return false };
     let mut cmd = std::process::Command::new(exe);
     cmd.args(std::env::args_os().skip(1));
     for var in SET_BY_MENU.lock().unwrap_or_else(|e| e.into_inner()).iter() {
         cmd.env_remove(var);
     }
-    match cmd.spawn() {
+    // The new run waits for this one to end (30 s at most) before it
+    // reads anything, so the compiled host pipelines are kept after it has
+    // started and before this run ends, with more time for the queued ones
+    // than an exit under a console's deadline has.
+    match spawn(cmd) {
         Ok(_) => {
             println!("settings       menu: restarting");
-            crate::modules::gameinput::shutdown();
-            std::process::exit(0);
+            end();
+            true
         }
         Err(e) => {
             println!("settings       menu: restart not started ({e})");
@@ -590,6 +634,14 @@ pub(super) fn set_heap(mb: u32) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_restart_whose_new_run_is_not_started_does_not_end_this_run() {
+        let mut ended = false;
+        let restarted = super::restart_with(|_| Err(std::io::Error::from_raw_os_error(8)), || ended = true);
+        assert!(!restarted);
+        assert!(!ended, "the pipelines' save is left to a later exit");
+    }
+
     use super::*;
 
     /// The heap's size reaches the log at the start (#2925), and nothing is

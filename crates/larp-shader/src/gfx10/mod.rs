@@ -46,6 +46,48 @@ pub enum Encoding {
     Scratch,
 }
 
+/// The dwords of one instruction, inline: at most [`Words::MAX`], the
+/// longest encoding the ISA has (a MIMG with three extra address dwords).
+///
+/// An IR keeps one per instruction for as long as the program lives, so a
+/// heap block each was allocator traffic and scattered memory in the
+/// middle of `ir::build` (measured by `benchmark_decode_and_ir_build`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Words {
+    len: u8,
+    data: [u32; 6],
+}
+
+impl Words {
+    /// The most dwords an instruction takes.
+    pub const MAX: usize = 6;
+
+    /// `words`, at most [`Words::MAX`] of them (every caller is bounded by
+    /// an encoding's length). A longer slice is a caller bug: it panics
+    /// instead of quietly dropping the tail, so a release build cannot turn
+    /// it into a corrupted instruction. The constructor stays inside the
+    /// crate, the only place that encodes instructions.
+    pub(crate) fn new(words: &[u32]) -> Self {
+        let n = words.len();
+        assert!(
+            n <= Self::MAX,
+            "an instruction of more than {} dwords",
+            Self::MAX
+        );
+        let mut data = [0; Self::MAX];
+        data[..n].copy_from_slice(words);
+        Self { len: n as u8, data }
+    }
+}
+
+impl std::ops::Deref for Words {
+    type Target = [u32];
+
+    fn deref(&self) -> &[u32] {
+        &self.data[..usize::from(self.len)]
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Instruction {
     /// Byte offset in the program.
@@ -53,7 +95,7 @@ pub struct Instruction {
     pub encoding: Encoding,
     pub opcode: u16,
     /// Every dword of the instruction, including literals and extra dwords.
-    pub words: Vec<u32>,
+    pub words: Words,
 }
 
 impl Instruction {
@@ -69,11 +111,12 @@ pub fn decode(code: &[u8]) -> Result<Vec<Instruction>, ShaderError> {
         return Err(isa(code.len(), "code size is not a multiple of 4"));
     }
     let words = code.len() / 4;
-    let mut slot = vec![u32::MAX; words];
+    // Grow the index as control flow reaches new offsets. Input may include an unused tail.
+    let mut slot = Vec::with_capacity(words.min(8192));
     let mut list: Vec<Instruction> = Vec::with_capacity((words / 2).min(4096));
     let mut pending = vec![0usize];
     while let Some(mut offset) = pending.pop() {
-        while offset >= code.len() || slot[offset / 4] == u32::MAX {
+        while slot.get(offset / 4).is_none_or(|&id| id == u32::MAX) {
             let inst = instruction(code, offset)?;
             let next = offset + 4 * inst.words.len();
             let flow = control(&inst, code.len(), |at| {
@@ -82,7 +125,16 @@ pub fn decode(code: &[u8]) -> Result<Vec<Instruction>, ShaderError> {
                     .rev()
                     .find_map(|idx| (slot[idx] != u32::MAX).then(|| &list[slot[idx] as usize]))
             })?;
-            slot[offset / 4] = list.len() as u32;
+            let index = offset / 4;
+            if index == slot.len() {
+                slot.push(list.len() as u32);
+            } else {
+                if index > slot.len() {
+                    // A jump grows the index through its target in a single reservation.
+                    slot.resize(index + 1, u32::MAX);
+                }
+                slot[index] = list.len() as u32;
+            }
             list.push(inst);
             match flow {
                 Flow::Next => offset = next,
@@ -286,11 +338,15 @@ fn instruction(code: &[u8], offset: usize) -> Result<Instruction, ShaderError> {
             _ => return Err(isa(offset, "unknown encoding")),
         }
     };
+    let mut dwords = [0u32; Words::MAX];
+    for (i, w) in dwords.iter_mut().take(len).enumerate() {
+        *w = word(i)?;
+    }
     Ok(Instruction {
         offset,
         encoding,
         opcode: opcode as u16,
-        words: (0..len).map(word).collect::<Result<_, _>>()?,
+        words: Words::new(&dwords[..len]),
     })
 }
 
@@ -463,6 +519,65 @@ mod tests {
         assert_eq!(list[0].name(), Some("s_cbranch_scc1"));
         assert_eq!(list[2].name(), Some("s_endpgm"));
         assert_eq!(list[4].name(), Some("s_endpgm"));
+    }
+
+    /// `Instruction::words` holds every dword the decoder read, in order: a
+    /// literal takes a second dword, and [`Words`] keeps both whole (a
+    /// shorter one would change what `fields` and the IR see).
+    #[test]
+    fn words_keep_every_dword_of_each_instruction() {
+        let plain: [u32; 5] = [
+            0xBF85_0002, // s_cbranch_scc1 +2
+            0x0600_0200, // v_add_f32 v0, v0, v1
+            0xBF81_0000, // s_endpgm
+            0x0E00_0200, // v_mul_f32 v0, v0, v1
+            0xBF81_0000, // s_endpgm
+        ];
+        let literal: [u32; 3] = [
+            0x3616_08FF, // v_and_b32 v11, lit(0x0000ffff), v4
+            0x0000_FFFF, // the literal
+            0xBF81_0000, // s_endpgm
+        ];
+        for words in [&plain[..], &literal[..]] {
+            let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let list = decode(&code).expect("decode synthetic program");
+            let got: Vec<u32> = list.iter().flat_map(|i| i.words.iter().copied()).collect();
+            assert_eq!(got, words);
+        }
+    }
+
+    /// The constructor's contract at its bound: the longest encoding fits
+    /// whole, and one dword more is refused rather than truncated.
+    #[test]
+    fn words_hold_the_longest_encoding_whole() {
+        let data = [1, 2, 3, 4, 5, 6];
+        assert_eq!(&*Words::new(&data), &data[..]);
+    }
+
+    #[test]
+    #[should_panic(expected = "an instruction of more than 6 dwords")]
+    fn words_refuse_an_overlength_instruction() {
+        let data = [0; Words::MAX + 1];
+        let _ = Words::new(&data);
+    }
+
+    #[test]
+    fn decode_fills_reachable_holes_and_ignores_a_trailing_payload() {
+        // Jump ahead, then branch back into a gap. The back edge to the first
+        // instruction must terminate, and the unreachable middle stays absent.
+        let mut words = vec![0u32; 4099];
+        words[0] = 0xbf82_0fff; // s_branch to word 4096
+        words[2] = 0xbf82_fffd; // s_branch to word 0
+        words[4096] = 0xbf84_f001; // s_cbranch_scc0 to word 2
+        words[4097] = 0xbf81_0000; // s_endpgm
+        let mut code: Vec<_> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let decoded = decode(&code).unwrap();
+        assert_eq!(
+            decoded.iter().map(|inst| inst.offset).collect::<Vec<_>>(),
+            [0, 8, 16384, 16388]
+        );
+        code.resize(code.len() + 32 * 1024, 0xff);
+        assert_eq!(decode(&code).unwrap(), decoded);
     }
 
     #[test]

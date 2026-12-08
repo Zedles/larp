@@ -321,6 +321,16 @@ pub(crate) fn release_dynamic(heap: usize, first: u32, n: u32) {
     }
 }
 
+/// Drop mirrors of released views into a superseded alias pool. The submitter
+/// has drained the previous flights and holds the submission lock.
+pub(crate) fn reclaim_pool_views(before: u64, ended: Option<&[u32]>) -> usize {
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    heaps.iter().filter_map(|&(_, _, h)| {
+        // SAFETY: registered heaps are live under the registry's read lock.
+        unsafe { &*(h as *const Heap) }.host.get()?.as_ref()
+    }).map(|host| host.reclaim_pool_views(before, ended)).sum()
+}
+
 impl Drop for Heap {
     fn drop(&mut self) {
         let at = std::ptr::from_ref::<Heap>(self) as usize;
@@ -442,7 +452,7 @@ const DSV_TAG: u32 = u32::from_le_bytes(*b"vDSV");
 
 /// A shader view or sampler as the title described it (descriptions in the
 /// host's layout, kept as words), for the host to build its own from.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum View {
     /// Constant buffer: GPU address and size.
     Constant(u64, u32),
@@ -506,10 +516,137 @@ impl View {
 /// are sampler states), and the shapes of placed views (their descriptions
 /// without the address: as many as the title has kinds of textures and
 /// sizes of buffers, however often it moves them).
+enum ViewIndexEntry {
+    Single(u32),
+    Collisions(Box<[u32]>),
+}
+
+/// Indexes canonical views in Views::list by a compact hash. The list owns
+/// each full view; the index stores only hashes and slots, verifying matches
+/// against the canonical view and resolving hash collisions exactly.
+struct ViewIndex(std::collections::BTreeMap<u64, ViewIndexEntry>);
+
+impl ViewIndex {
+    const fn new() -> Self {
+        Self(std::collections::BTreeMap::new())
+    }
+
+    fn get(&self, hash: u64, view: &View, list: &[(View, u32)]) -> Option<u32> {
+        match self.0.get(&hash)? {
+            ViewIndexEntry::Single(index) => {
+                (list[*index as usize].0 == *view).then_some(*index)
+            }
+            ViewIndexEntry::Collisions(indices) => indices
+                .iter()
+                .copied()
+                .find(|&index| list[index as usize].0 == *view),
+        }
+    }
+
+    fn insert(&mut self, hash: u64, index: u32, list: &[(View, u32)]) {
+        use std::collections::btree_map::Entry;
+
+        match self.0.entry(hash) {
+            Entry::Vacant(entry) => {
+                entry.insert(ViewIndexEntry::Single(index));
+            }
+            Entry::Occupied(entry) => {
+                let value = entry.into_mut();
+                match value {
+                    ViewIndexEntry::Single(existing) => {
+                        let previous = *existing;
+                        if list[previous as usize].0 == list[index as usize].0 {
+                            debug_assert_eq!(previous, index);
+                        } else {
+                            *value = ViewIndexEntry::Collisions(
+                                vec![previous, index].into_boxed_slice(),
+                            );
+                        }
+                    }
+                    ViewIndexEntry::Collisions(indices) => {
+                        if indices
+                            .iter()
+                            .any(|&existing| list[existing as usize].0 == list[index as usize].0)
+                        {
+                            return;
+                        }
+                        let mut extended = Vec::with_capacity(indices.len() + 1);
+                        extended.extend_from_slice(indices);
+                        extended.push(index);
+                        *indices = extended.into_boxed_slice();
+                    }
+                }
+            }
+        }
+    }
+
+    fn remove(&mut self, hash: u64, index: u32) {
+        let mut remove = false;
+        let mut promote = None;
+        if let Some(value) = self.0.get_mut(&hash) {
+            match value {
+                ViewIndexEntry::Single(existing) => remove = *existing == index,
+                ViewIndexEntry::Collisions(indices) => {
+                    if let Some(at) = indices.iter().position(|&found| found == index) {
+                        let mut remaining = indices.to_vec();
+                        remaining.swap_remove(at);
+                        match remaining.len() {
+                            0 => remove = true,
+                            1 => promote = Some(remaining[0]),
+                            _ => *indices = remaining.into_boxed_slice(),
+                        }
+                    }
+                }
+            }
+        }
+        if remove {
+            self.0.remove(&hash);
+        } else if let Some(remaining) = promote {
+            self.0.insert(hash, ViewIndexEntry::Single(remaining));
+        }
+    }
+
+    #[cfg(any(test, feature = "diagnostics"))]
+    fn len(&self) -> usize {
+        self.0
+            .values()
+            .map(|entry| match entry {
+                ViewIndexEntry::Single(_) => 1,
+                ViewIndexEntry::Collisions(indices) => indices.len(),
+            })
+            .sum()
+    }
+
+    #[cfg(any(test, feature = "diagnostics"))]
+    fn memory_bytes(&self) -> u64 {
+        let entries = self.0.len() as u64
+            * std::mem::size_of::<(u64, ViewIndexEntry)>() as u64
+            * 3
+            / 2;
+        let collisions = self
+            .0
+            .values()
+            .map(|entry| match entry {
+                ViewIndexEntry::Single(_) => 0,
+                ViewIndexEntry::Collisions(indices) => {
+                    indices.len() as u64 * std::mem::size_of::<u32>() as u64
+                }
+            })
+            .sum::<u64>();
+        entries + collisions
+    }
+}
+
+fn view_hash(view: &View) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    std::hash::Hash::hash(view, &mut hasher);
+    std::hash::Hasher::finish(&hasher)
+}
+
 struct Views {
     /// Each entry's view and generation.
     list: Vec<(View, u32)>,
-    index: std::collections::BTreeMap<View, u32>,
+    index: ViewIndex,
     /// Entries naming each resource.
     by_resource: std::collections::BTreeMap<usize, Vec<u32>>,
     free: Vec<u32>,
@@ -517,6 +654,9 @@ struct Views {
     /// ([`Views::entry`]). A placed view that no longer fits in a record
     /// becomes one of these, and nothing else ever frees it.
     ownerless: std::collections::VecDeque<(u32, u32)>,
+    /// One bit an entry: an entry of [`Views::ownerless`] asked for again
+    /// since it was queued or last passed over ([`Views::entry_kept`]).
+    asked_again: Vec<u64>,
     /// How many shapes of views of placed memory there are
     /// ([`SHAPE_PAGES`]; the number of each: [`SHAPE_INDEX`]).
     shapes: usize,
@@ -524,10 +664,11 @@ struct Views {
 
 static VIEWS: std::sync::Mutex<Views> = std::sync::Mutex::new(Views {
     list: Vec::new(),
-    index: std::collections::BTreeMap::new(),
+    index: ViewIndex::new(),
     by_resource: std::collections::BTreeMap::new(),
     free: Vec::new(),
     ownerless: std::collections::VecDeque::new(),
+    asked_again: Vec::new(),
     shapes: 0,
 });
 const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
@@ -819,6 +960,55 @@ fn ownerless_cap() -> usize {
     })
 }
 
+/// How full the views' table is, for [`fill_line`]: placed views' shapes
+/// numbered, table entries of views without a resource kept, and placed
+/// views since the last line that found the shapes full (each took
+/// [`VIEWS`]' lock to become such an entry). Written under that lock, on
+/// the paths that number a new shape or make a new entry only.
+static FILL: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+/// Whether the shapes have been full, and the entries without a resource at
+/// their cap, yet: each is told once.
+static FILL_TOLD: [std::sync::atomic::AtomicBool; 2] = [const { std::sync::atomic::AtomicBool::new(false) }; 2];
+
+/// Tells once that `FILL_TOLD[which]` has happened.
+fn tell_once(which: usize, text: impl FnOnce() -> String) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !FILL_TOLD[which].load(Relaxed) && !FILL_TOLD[which].swap(true, Relaxed) {
+        tracing::warn!("{}", text());
+    }
+}
+
+/// Whether a line kept to one every `every` ms is due at `now`: the first
+/// caller at or past `next` moves it on.
+fn due(next: &std::sync::atomic::AtomicU64, now: u64, every: u64) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    let at = next.load(Relaxed);
+    now >= at && next.compare_exchange(at, now + every, Relaxed, Relaxed).is_ok()
+}
+
+/// The text of [`fill_line`].
+fn fill_text(shapes: u64, ownerless: u64, cap: usize, full: u64) -> String {
+    let cap = if cap == 0 { "no cap".to_owned() } else { format!("cap {cap}") };
+    format!(
+        "views' table: placed views' shapes {shapes} of {SHAPES} ({:.1}%); entries without a resource {ownerless} \
+         ({cap}); placed views that found the shapes full since the last line: {full}",
+        shapes as f64 * 100.0 / SHAPES as f64,
+    )
+}
+
+/// One line every five minutes (all builds) on how full the views' table
+/// is: a long session slows as the shapes of placed views fill and new
+/// placed views then become entries under [`VIEWS`]' lock.
+pub(crate) fn fill_line() {
+    use std::sync::atomic::Ordering::Relaxed;
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if !due(&NEXT, crate::host::now_ms(), 300_000) {
+        return;
+    }
+    let text = fill_text(FILL[0].load(Relaxed), FILL[1].load(Relaxed), ownerless_cap(), FILL[2].swap(0, Relaxed));
+    tracing::info!("{text}");
+}
+
 impl Views {
     /// The number of `shape`, a new one if it is not there yet; `None` when
     /// the shapes are full (the view is then a table entry).
@@ -829,12 +1019,15 @@ impl Views {
             Err(place) => place,
         };
         if self.shapes >= SHAPES {
+            FILL[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            tell_once(0, || format!("views' table: placed views' shapes are full ({SHAPES}); new ones become entries"));
             return None;
         }
         let at = self.shapes;
         let page = SHAPE_PAGES[at / SHAPE_PAGE].get_or_init(|| (0..SHAPE_PAGE).map(|_| std::sync::OnceLock::new()).collect());
         let _ = page[at % SHAPE_PAGE].set(shape);
         self.shapes += 1;
+        FILL[0].store(self.shapes as u64, std::sync::atomic::Ordering::Relaxed);
         SHAPE_INDEX[place].store(at as u32 + 1, std::sync::atomic::Ordering::Release);
         Some(at as u32)
     }
@@ -847,17 +1040,49 @@ impl Views {
 
     /// [`entry`](Self::entry), keeping at most `cap` entries of views
     /// without a resource (0: all).
+    ///
+    /// Past the cap the oldest entry goes, unless the title asked for its
+    /// view again since it was queued: that one is queued again (a second
+    /// chance) and the next oldest is looked at. Evicting by creation alone
+    /// dropped a view the title was still using, as on a drive back into
+    /// an area seen before, whose slots then read as no view (#3237). The
+    /// cap, and so the memory, stay as they were; each entry is passed over
+    /// at most once for each time it is asked for again.
     fn entry_kept(&mut self, view: View, cap: usize) -> [u32; 2] {
         let ownerless = view.resources() == [0, 0] && matches!(view, View::Constant(..) | View::Placed(..));
-        let fresh = !self.index.contains_key(&view);
-        let words = self.entry_made(view);
-        if ownerless && fresh {
-            self.ownerless.push_back((words[0], words[1]));
-            while cap != 0 && self.ownerless.len() > cap {
-                let (i, generation) = self.ownerless.pop_front().expect("longer than cap");
+        let hash = view_hash(&view);
+        let existing = self.index.get(hash, &view, &self.list);
+        let fresh = existing.is_none();
+        let words = self.entry_made(view, hash, existing);
+        if !ownerless {
+            return words;
+        }
+        let i = words[0] as usize;
+        if self.asked_again.len() <= i / 64 {
+            self.asked_again.resize(i / 64 + 1, 0);
+        }
+        let bit = 1u64 << (i % 64);
+        if !fresh {
+            self.asked_again[i / 64] |= bit;
+            return words;
+        }
+        self.asked_again[i / 64] &= !bit;
+        // Room is made before the new entry is queued, so it is never the
+        // one passed over to.
+        while cap != 0 && self.ownerless.len() >= cap {
+            tell_once(1, || format!("views' table: entries without a resource reached their cap ({cap})"));
+            let (i, generation) = self.ownerless.pop_front().expect("as long as cap");
+            let (word, bit) = (i as usize / 64, 1u64 << (i % 64));
+            let current = self.list.get(i as usize).is_some_and(|&(_, g)| g == generation);
+            if current && self.asked_again[word] & bit != 0 {
+                self.asked_again[word] &= !bit;
+                self.ownerless.push_back((i, generation));
+            } else {
                 self.free_ownerless(i, generation);
             }
         }
+        self.ownerless.push_back((words[0], words[1]));
+        FILL[1].store(self.ownerless.len() as u64, std::sync::atomic::Ordering::Relaxed);
         words
     }
 
@@ -869,35 +1094,43 @@ impl Views {
     /// frame, so telling the heap pass to remake them would null a slot
     /// the title has not replaced yet.
     fn free_ownerless(&mut self, i: u32, generation: u32) {
-        let Some((view, current)) = self.list.get(i as usize).cloned() else {
-            return;
+        let hash = {
+            let Some((view, current)) = self.list.get(i as usize) else {
+                return;
+            };
+            if *current != generation {
+                return;
+            }
+            let hash = view_hash(view);
+            if self.index.get(hash, view, &self.list) != Some(i) {
+                return;
+            }
+            hash
         };
-        if current != generation || self.index.get(&view) != Some(&i) {
-            return;
-        }
-        self.index.remove(&view);
+        self.index.remove(hash, i);
         self.list[i as usize].1 = ((generation + 1) & GENERATIONS).max(1);
         self.free.push(i);
     }
 
-    fn entry_made(&mut self, view: View) -> [u32; 2] {
-        let i = match self.index.get(&view) {
-            Some(&i) => i,
+    fn entry_made(&mut self, view: View, hash: u64, existing: Option<u32>) -> [u32; 2] {
+        let i = match existing {
+            Some(i) => i,
             None => {
+                let resources = view.resources();
                 let i = match self.free.pop() {
                     Some(i) => {
-                        self.list[i as usize].0 = view.clone();
+                        self.list[i as usize].0 = view;
                         i
                     }
                     None => {
-                        self.list.push((view.clone(), 1));
+                        self.list.push((view, 1));
                         self.list.len() as u32 - 1
                     }
                 };
-                for r in view.resources().into_iter().filter(|&r| r != 0) {
+                for r in resources.into_iter().filter(|&r| r != 0) {
                     self.by_resource.entry(r).or_default().push(i);
                 }
-                self.index.insert(view, i);
+                self.index.insert(hash, i, &self.list);
                 i
             }
         };
@@ -938,8 +1171,8 @@ fn words_for(view: View) -> [u32; 2] {
 
 /// For the memory line: the distinct views kept ([`Views`]), those of them
 /// free for reuse, and the bytes the table and its index hold for them (an
-/// estimate: an entry of the table, and one of the index with its share of
-/// a tree node; the shapes, and the pages of their index); then the entries that are constant
+/// estimate: table entries and compact hash-index nodes, plus rare collision slices;
+/// the shapes and their index pages); then the entries that are constant
 /// buffer views and views of placed memory (those that did not fit a
 /// record), the shapes of
 /// placed views kept, and the views named whole in their records since the
@@ -948,6 +1181,7 @@ fn words_for(view: View) -> [u32; 2] {
 pub(crate) fn views_kept() -> [u64; 8] {
     use std::sync::atomic::Ordering::Relaxed;
     let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+    debug_assert_eq!(views.index.len(), views.list.len() - views.free.len());
     let each = size_of::<(View, u32)>() as u64;
     let shape = size_of::<Shape>() as u64;
     let (mut constants, mut placed) = (0, 0);
@@ -962,7 +1196,8 @@ pub(crate) fn views_kept() -> [u64; 8] {
         views.list.len() as u64,
         views.free.len() as u64,
         views.list.capacity() as u64 * each
-            + views.index.len() as u64 * each * 3 / 2
+            + views.index.memory_bytes()
+            + views.asked_again.capacity() as u64 * 8
             + views.shapes.next_multiple_of(SHAPE_PAGE) as u64 * shape
             // (The index: a page for each shape until all its pages are touched.)
             + (views.shapes as u64 * 4096).min(SHAPES as u64 * 8),
@@ -1167,6 +1402,8 @@ fn write_record(handle: u64, view: View) -> bool {
 /// (not 0); in a view's slot (32 bytes) with the five words `carried`
 /// after them ([`Record::carried`]).
 fn write_words(handle: u64, i: u32, generation: u32, carried: Option<[u32; 5]>) {
+    // A view made straight into a persistent table in a rewrite.
+    crate::tablefill::will_write(handle, 1);
     let _writing = writing(handle);
     match carried {
         Some([a, b, c, d, e]) => {
@@ -1403,13 +1640,22 @@ pub(crate) fn forget(resource: usize) {
     // after a count names no view this release ended at or before it.
     let mut ended = ENDED.lock().unwrap_or_else(|e| e.into_inner());
     for i in entries {
-        let (view, generation) = views.list[i as usize].clone();
+        let (hash, generation) = {
+            let Some((view, generation)) = views.list.get(i as usize) else {
+                continue;
+            };
+            if !view.resources().contains(&resource) {
+                continue;
+            }
+            let hash = view_hash(view);
+            if views.index.get(hash, view, &views.list) != Some(i) {
+                continue;
+            }
+            (hash, *generation)
+        };
         // Entries freed through a view's other resource may hold another
         // view by now.
-        if views.index.get(&view) != Some(&i) || !view.resources().contains(&resource) {
-            continue;
-        }
-        views.index.remove(&view);
+        views.index.remove(hash, i);
         // (Below the bits that say a record is no table entry.)
         views.list[i as usize].1 = ((generation + 1) & GENERATIONS).max(1);
         // The view's other resource (a counter) keeps a stale entry, which
@@ -1611,6 +1857,9 @@ fn event_record(handle: u64, view: View) {
     let carried = stage::carry(&host, i, generation);
     #[cfg(feature = "diagnostics")]
     RECORDS[EVENT_WRITES].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    // A persistent table's lock, if this is one's slot in a rewrite, before
+    // the host heap's lock below, not under it.
+    crate::tablefill::will_write(handle, 1);
     apart_from_makings(handle, || {
         crate::texevents::slot_writing(handle, u64::from(generation) << 32 | u64::from(i));
         write_words(handle, i, generation, Some(carried));
@@ -1710,6 +1959,10 @@ pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u6
         // the last slot back where the destination overlaps the source past
         // its start, as a copy of the whole range would.
         let back = dst > src && dst < src + len;
+        // Before the first slot changes (`crate::list::thin`).
+        if kind == VIEWS_KIND {
+            crate::tablefill::will_write(dst, len);
+        }
         for k in 0..u64::from(count) {
             let at = (if back { u64::from(count) - 1 - k } else { k }) * step;
             let _writing = writing(dst + at);
@@ -1876,8 +2129,177 @@ static FUNCTIONS: Table<24> = {
 };
 
 #[cfg(test)]
+mod view_index_tests {
+    use super::{View, ViewIndex, view_hash};
+
+    #[test]
+    fn collision_buckets_preserve_identity_and_shrink_on_removal() {
+        let first = View::Constant(0x1000, 256);
+        let second = View::Constant(0x2000, 512);
+        let list = vec![(first.clone(), 1), (second.clone(), 1)];
+        let hash = 0x1234_5678_9abc_def0;
+        let mut index = ViewIndex::new();
+
+        index.insert(hash, 0, &list);
+        index.insert(hash, 1, &list);
+        assert_eq!(index.get(hash, &first, &list), Some(0));
+        assert_eq!(index.get(hash, &second, &list), Some(1));
+        assert_eq!(index.len(), 2);
+
+        index.remove(hash, 0);
+        assert_eq!(index.get(hash, &first, &list), None);
+        assert_eq!(index.get(hash, &second, &list), Some(1));
+        assert_eq!(index.len(), 1);
+        assert!(matches!(
+            index.0.get(&hash),
+            Some(super::ViewIndexEntry::Single(1))
+        ));
+
+        index.remove(hash, 1);
+        assert_eq!(index.len(), 0);
+        assert!(index.0.is_empty());
+        assert_eq!(index.memory_bytes(), 0);
+    }
+
+    #[test]
+    fn hash_index_uses_less_memory_than_duplicate_view_keys() {
+        let old_entry = std::mem::size_of::<(View, u32)>() as u64 * 3 / 2;
+        let new_entry = std::mem::size_of::<(u64, super::ViewIndexEntry)>() as u64 * 3 / 2;
+        let saved_per_view = old_entry - new_entry;
+
+        assert!(saved_per_view >= 100);
+        assert!(
+            saved_per_view * 3_250_000 >= 300 * 1024 * 1024,
+            "the observed 3.25M-entry workload should save at least 300 MiB"
+        );
+    }
+
+    #[test]
+    fn unique_entries_use_the_canonical_view_in_the_list() {
+        let view = View::Constant(0x4000, 1024);
+        let list = vec![(view.clone(), 1)];
+        let hash = view_hash(&view);
+        let mut index = ViewIndex::new();
+
+        index.insert(hash, 0, &list);
+        assert_eq!(index.get(hash, &view, &list), Some(0));
+        assert!(index.memory_bytes() > 0);
+
+        index.remove(hash, 0);
+        assert_eq!(index.len(), 0);
+        assert_eq!(index.memory_bytes(), 0);
+    }
+}
+
+#[cfg(test)]
 mod tests {
-    use super::{normalize_placed_desc, shape_of};
+    use super::{SHAPES, View, ViewIndex, Views, due, fill_text, normalize_placed_desc, shape_of, view_hash};
+
+    fn views() -> Views {
+        Views {
+            list: Vec::new(),
+            index: ViewIndex::new(),
+            by_resource: std::collections::BTreeMap::new(),
+            free: Vec::new(),
+            ownerless: std::collections::VecDeque::new(),
+            asked_again: Vec::new(),
+            shapes: 0,
+        }
+    }
+
+    /// A view with no resource, told apart by `n`.
+    fn ownerless(n: u64) -> View {
+        View::Constant(0x1_0000 + n * 256, 256)
+    }
+
+    fn kept(views: &Views, n: u64) -> bool {
+        views.index.get(view_hash(&ownerless(n)), &ownerless(n), &views.list).is_some()
+    }
+
+    #[test]
+    fn past_the_cap_the_oldest_view_not_asked_for_again_goes() {
+        let mut v = views();
+        for n in 0..4 {
+            v.entry_kept(ownerless(n), 4);
+        }
+        // View 0 is asked for again (the title came back to it); then a
+        // fifth is made: view 1, the oldest not asked for again, goes.
+        v.entry_kept(ownerless(0), 4);
+        v.entry_kept(ownerless(4), 4);
+        assert!(kept(&v, 0), "a view asked for again keeps its entry");
+        assert!(!kept(&v, 1));
+        assert!((2..5).all(|n| kept(&v, n)));
+        assert_eq!(v.ownerless.len(), 4);
+    }
+
+    #[test]
+    fn a_second_chance_is_used_up_when_not_asked_for_again() {
+        let mut v = views();
+        for n in 0..4 {
+            v.entry_kept(ownerless(n), 4);
+        }
+        v.entry_kept(ownerless(0), 4);
+        // Four new views: view 0 is passed over once, then goes in its turn.
+        for n in 4..8 {
+            v.entry_kept(ownerless(n), 4);
+        }
+        assert!(!kept(&v, 0));
+        assert!((4..8).all(|n| kept(&v, n)));
+        assert_eq!(v.ownerless.len(), 4);
+    }
+
+    #[test]
+    fn every_view_asked_for_again_still_keeps_the_cap() {
+        let mut v = views();
+        for n in 0..4 {
+            v.entry_kept(ownerless(n), 4);
+        }
+        for n in 0..4 {
+            v.entry_kept(ownerless(n), 4);
+        }
+        v.entry_kept(ownerless(4), 4);
+        assert_eq!(v.ownerless.len(), 4);
+        assert_eq!((0..5).filter(|&n| kept(&v, n)).count(), 4);
+        // All were passed over once; the oldest of them went.
+        assert!(!kept(&v, 0) && kept(&v, 4));
+    }
+
+    #[test]
+    fn a_freed_entry_made_again_for_another_view_starts_without_a_chance() {
+        let mut v = views();
+        for n in 0..2 {
+            v.entry_kept(ownerless(n), 2);
+        }
+        v.entry_kept(ownerless(1), 2);
+        // View 0 goes; its entry is made again for view 2.
+        v.entry_kept(ownerless(2), 2);
+        assert!(!kept(&v, 0));
+        let [i, _] = v.entry_kept(ownerless(3), 2);
+        // View 1 had a chance (passed over), view 2 had none: view 2 went
+        // now, and view 3 took its freed entry.
+        assert!(kept(&v, 1) && !kept(&v, 2) && kept(&v, 3));
+        assert_eq!(v.list[i as usize].0, ownerless(3));
+    }
+
+    #[test]
+    fn fill_line_is_due_once_per_interval() {
+        let next = std::sync::atomic::AtomicU64::new(0);
+        assert!(due(&next, 10, 300_000));
+        assert!(!due(&next, 10, 300_000));
+        assert!(!due(&next, 300_009, 300_000));
+        assert!(due(&next, 300_010, 300_000));
+        assert!(!due(&next, 300_011, 300_000));
+    }
+
+    #[test]
+    fn fill_text_names_counts_and_cap() {
+        let full = fill_text(SHAPES as u64, 1 << 20, 1 << 20, 42);
+        assert!(full.contains(&format!("shapes {SHAPES} of {SHAPES} (100.0%)")), "{full}");
+        assert!(full.contains("entries without a resource 1048576 (cap 1048576)"), "{full}");
+        assert!(full.ends_with("since the last line: 42"), "{full}");
+        let empty = fill_text(0, 0, 0, 0);
+        assert!(empty.contains("(0.0%)") && empty.contains("(no cap)"), "{empty}");
+    }
 
     #[test]
     fn normalize_placed_desc_preserves_tex1d_array_srv_min_lod_clamp() {

@@ -207,7 +207,23 @@ pub extern "system" fn CreateWindowExA(
 /// A top-level window larger than the work area is shrunk to fit, keeping
 /// its proportions, and centred; what it shows is scaled to it (the swap
 /// chain stretches).
+///
+/// The process is per-monitor DPI aware (`apps/larp` `dpi`), so sizes are
+/// physical pixels. A title's size is first scaled by the system's scale,
+/// as Windows scaled the window of a DPI-unaware process, so a window that
+/// fits keeps the size on screen it had before; under `LARP_DPI_SCALED`
+/// the system's DPI reads 96 and nothing changes.
 fn fit(parent: HWND, x: i32, y: i32, width: i32, height: i32) -> (i32, i32, i32, i32) {
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn GetDpiForSystem() -> u32;
+    }
+    let (width, height) = if parent.is_null() {
+        // SAFETY: no arguments.
+        scaled_for(unsafe { GetDpiForSystem() }, width, height)
+    } else {
+        (width, height)
+    };
     let mut area = RECT::default();
     // SAFETY: `area` receives the primary monitor's work area.
     let known =
@@ -221,6 +237,17 @@ fn fit(parent: HWND, x: i32, y: i32, width: i32, height: i32) -> (i32, i32, i32,
     let left = area.left + (area.right - area.left - w) / 2;
     let top = area.top + (area.bottom - area.top - h) / 2;
     (left, top, w, h)
+}
+
+/// `width` x `height` at `dpi` (96 is 100%), rounded; unchanged at 96 or
+/// below, or if either is `CW_USEDEFAULT` (or not positive).
+fn scaled_for(dpi: u32, width: i32, height: i32) -> (i32, i32) {
+    if dpi <= 96 || width <= 0 || height <= 0 {
+        return (width, height);
+    }
+    let scale =
+        |side: i32| ((i64::from(side) * i64::from(dpi) + 48) / 96).min(i64::from(i32::MAX)) as i32;
+    (scale(width), scale(height))
 }
 
 /// `width` x `height` scaled down to fit `area`, or unchanged if it fits
@@ -339,6 +366,31 @@ extern "system" fn window_proc(
     if message == wm::WM_SETFOCUS {
         detach_ime(hwnd);
     }
+    // Per-monitor aware (`apps/larp` `dpi`), a window is not resized by
+    // Windows when it moves onto a monitor of another scale or its
+    // monitor's scale changes: it is sent this with the size that keeps it
+    // the same on screen. A framed window takes it; a borderless one
+    // (Alt+Enter) is put back over its monitor, whose physical size a
+    // scale change leaves as it is. A console title knows no such message.
+    if message == wm::WM_DPICHANGED {
+        if lparam != 0 && !larp_gpu::keep_borderless(hwnd) {
+            // SAFETY: for this message `lparam` points to the suggested
+            // rectangle; `hwnd` is the window being sent it.
+            unsafe {
+                let to = &*(lparam as *const RECT);
+                wm::SetWindowPos(
+                    hwnd,
+                    std::ptr::null_mut(),
+                    to.left,
+                    to.top,
+                    to.right - to.left,
+                    to.bottom - to.top,
+                    wm::SWP_NOZORDER | wm::SWP_NOACTIVATE,
+                );
+            }
+        }
+        return 0;
+    }
     if larp_gpu::alt_enter(hwnd, message, wparam, lparam) {
         return 0;
     }
@@ -408,31 +460,105 @@ const RELAUNCHED_FROM: &str = "LARP_RELAUNCHED_FROM";
 /// Starts `larp` again with `args` (after the title has suspended); the
 /// new process waits until this one has ended.
 pub(crate) fn relaunch(args: Vec<std::ffi::OsString>) {
-    use windows_sys::Win32::Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE};
-    let mut me: HANDLE = std::ptr::null_mut();
-    // SAFETY: an inheritable duplicate of our own process handle.
-    let duplicated = unsafe {
-        DuplicateHandle(
-            GetCurrentProcess(),
-            GetCurrentProcess(),
-            GetCurrentProcess(),
-            &mut me,
-            0,
-            1,
-            DUPLICATE_SAME_ACCESS,
-        )
-    } != 0;
     let spawned = std::env::current_exe().and_then(|exe| {
         let mut command = std::process::Command::new(exe);
         command.args(&args);
-        if duplicated {
-            command.env(RELAUNCHED_FROM, (me as usize).to_string());
-        }
-        command.spawn()
+        spawn_after_us(command)
     });
     match spawned {
         Ok(child) => tracing::info!(pid = child.id(), ?args, "relaunch: started"),
         Err(e) => tracing::warn!(%e, "relaunch: failed, the title just ends"),
+    }
+}
+
+/// Starts `command`, a `larp` that waits (30 s at most,
+/// [`wait_for_previous`]) until this process has ended before it reads
+/// anything of the title's or the layer's. Nothing is started if the
+/// handle it would wait on cannot be made: a new run that did not wait
+/// could read the files this one is still writing.
+pub(crate) fn spawn_after_us(command: std::process::Command) -> std::io::Result<std::process::Child> {
+    use windows_sys::Win32::Foundation::{CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE};
+    let own = || {
+        let mut me: HANDLE = std::ptr::null_mut();
+        // SAFETY: an inheritable duplicate of our own process handle.
+        let made = unsafe {
+            DuplicateHandle(GetCurrentProcess(), GetCurrentProcess(), GetCurrentProcess(), &mut me, 0, 1, DUPLICATE_SAME_ACCESS)
+        };
+        if made == 0 { Err(std::io::Error::last_os_error()) } else { Ok(me as usize) }
+    };
+    // SAFETY: the duplicate made above, which no child holds.
+    spawn_after(command, own, |me| unsafe {
+        CloseHandle(me as HANDLE);
+    })
+}
+
+/// [`spawn_after_us`] with the handle's making (`own`) and closing
+/// (`close`, for a child that could not be started) given. A
+/// [`RELAUNCHED_FROM`] this process inherited is not passed on: it names a
+/// handle of the run before this one.
+fn spawn_after(
+    mut command: std::process::Command,
+    own: impl FnOnce() -> std::io::Result<usize>,
+    close: impl FnOnce(usize),
+) -> std::io::Result<std::process::Child> {
+    command.env_remove(RELAUNCHED_FROM);
+    let me = own()?;
+    command.env(RELAUNCHED_FROM, me.to_string());
+    let child = command.spawn();
+    if child.is_err() {
+        close(me);
+    }
+    child
+}
+
+#[cfg(test)]
+mod spawn_tests {
+    use super::{RELAUNCHED_FROM, spawn_after};
+
+    /// A command that leaves `marker` behind if it runs, with what it saw
+    /// of [`RELAUNCHED_FROM`].
+    fn marking(marker: &std::path::Path) -> std::process::Command {
+        let mut command = std::process::Command::new("cmd");
+        // Raw: cmd reads its own quoting, not the escapes `arg` writes.
+        std::os::windows::process::CommandExt::raw_arg(&mut command, format!("/c echo [%{RELAUNCHED_FROM}%]> \"{}\"", marker.display()));
+        command
+    }
+
+    fn marker(name: &str) -> std::path::PathBuf {
+        let path = std::env::temp_dir().join(format!("larp-spawn-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        path
+    }
+
+    #[test]
+    fn no_run_is_started_when_the_handle_it_waits_on_cannot_be_made() {
+        let path = marker("refused");
+        let mut closed = false;
+        let spawned = spawn_after(marking(&path), || Err(std::io::Error::from_raw_os_error(8)), |_| closed = true);
+        assert_eq!(spawned.err().and_then(|e| e.raw_os_error()), Some(8));
+        assert!(!closed, "nothing was made, so nothing is closed");
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(!path.exists(), "a child ran without the handle");
+    }
+
+    #[test]
+    fn a_started_run_is_given_this_run_s_handle_and_not_an_inherited_one() {
+        let path = marker("started");
+        let mut command = marking(&path);
+        command.env(RELAUNCHED_FROM, "999");
+        let mut child = spawn_after(command, || Ok(1234), |_| panic!("the child started")).expect("spawn");
+        assert!(child.wait().expect("wait").success());
+        let seen = std::fs::read_to_string(&path).expect("marker");
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(seen.trim(), "[1234]");
+    }
+
+    #[test]
+    fn the_handle_is_closed_when_the_run_cannot_be_started() {
+        let mut closed = None;
+        let command = std::process::Command::new("larp-no-such-program-to-start");
+        assert!(spawn_after(command, || Ok(77), |me| closed = Some(me)).is_err());
+        assert_eq!(closed, Some(77));
     }
 }
 
@@ -466,6 +592,28 @@ fn end() {
     unsafe { TerminateProcess(GetCurrentProcess(), 0) };
 }
 
+/// The title's message pump, the host's own. When it finds nothing the queue is empty and every
+/// message before it has been dispatched: the mouse camera dates the motion those brought by
+/// that moment (`mouse::peek_found_nothing`).
+pub extern "system" fn PeekMessageA(message: *mut wm::MSG, hwnd: HWND, min: u32, max: u32, remove: u32) -> i32 {
+    // SAFETY: the title's own arguments, forwarded.
+    let found = unsafe { wm::PeekMessageA(message, hwnd, min, max, remove) };
+    if found == 0 {
+        crate::modules::gameinput::mouse::peek_found_nothing(hwnd as usize, min, max);
+    }
+    found
+}
+
+/// The one export the title's ANSI message API set is answered for: the rest of that set stays
+/// the host's, and no other DLL name is answered with it.
+pub(crate) fn message_module() -> HleModule {
+    HleModule {
+        name: "lifecycle-message",
+        dlls: &["ext-ms-win-rtcore-ntuser-message-ansi-*"],
+        exports: vec![hle_export!(PeekMessageA)],
+    }
+}
+
 pub(crate) fn module() -> HleModule {
     HleModule {
         name: "lifecycle",
@@ -481,6 +629,72 @@ pub(crate) fn module() -> HleModule {
             hle_export!(CreateWindowExW),
             hle_export!(CreateWindowExA),
         ],
+    }
+}
+
+#[cfg(test)]
+mod size_tests {
+    use super::{RECT, fit_into, scaled_for};
+
+    #[test]
+    fn a_size_at_200_percent_is_doubled_and_at_100_unchanged() {
+        assert_eq!(scaled_for(192, 1280, 720), (2560, 1440));
+        assert_eq!(scaled_for(96, 1280, 720), (1280, 720));
+    }
+
+    #[test]
+    fn a_size_at_150_percent_is_rounded() {
+        assert_eq!(scaled_for(144, 1280, 721), (1920, 1082));
+    }
+
+    #[test]
+    fn cw_usedefault_is_not_scaled() {
+        let default = i32::MIN; // CW_USEDEFAULT
+        assert_eq!(scaled_for(192, default, default), (default, default));
+    }
+
+    #[test]
+    fn a_scaled_size_bigger_than_the_screen_is_then_fitted() {
+        // 3840x2160 at 200% on a 5120x1400 work area (physical pixels).
+        let area = RECT {
+            left: 0,
+            top: 0,
+            right: 5120,
+            bottom: 1400,
+        };
+        let (w, h) = scaled_for(192, 3840, 2160);
+        assert_eq!(fit_into(&area, w, h), (2488, 1400));
+    }
+}
+
+#[cfg(test)]
+mod message_tests {
+    use crate::registry::lookup;
+
+    #[test]
+    fn the_message_api_set_is_answered_for_the_pump_alone() {
+        let message = "ext-ms-win-rtcore-ntuser-message-ansi-l1-1-0.dll";
+        let window = "ext-ms-win-rtcore-ntuser-window-l1-1-0.dll";
+        let notify = "api-ms-win-core-psm-appnotify-l1-1-0.dll";
+        assert_eq!(lookup(message, "PeekMessageA"), Some(super::PeekMessageA as *const () as usize));
+        // Nothing else of ours answers under the message set's name: the host's own does.
+        for name in [
+            "CreateWindowExA",
+            "CreateWindowExW",
+            "RegisterAppStateChangeNotification",
+            "UnregisterAppStateChangeNotification",
+            "RegisterAppConstrainedChangeNotification",
+            "UnregisterAppConstrainedChangeNotification",
+            "DispatchMessageA",
+            "GetMessageA",
+        ] {
+            assert_eq!(lookup(message, name), None, "{name}");
+        }
+        // And the pump is not answered under the names the window and notification exports have.
+        assert_eq!(lookup(window, "PeekMessageA"), None);
+        assert_eq!(lookup(notify, "PeekMessageA"), None);
+        assert!(lookup(window, "CreateWindowExA").is_some());
+        assert!(lookup(notify, "RegisterAppStateChangeNotification").is_some());
     }
 }
 

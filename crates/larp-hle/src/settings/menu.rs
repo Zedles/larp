@@ -5,6 +5,7 @@
 //! until everything is let go after it closes, the title is given no pad
 //! or keyboard input. Drawn by `larp_gpu::overlay`.
 
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use larp_game::settings::{Page, Target, When};
@@ -30,6 +31,51 @@ pub const FIRST_PERSON: u32 = 0x200;
 pub const RESET: u32 = 0x400;
 /// Every option of the tab back to its default, asked first (Y on a pad, F).
 pub const RESET_ALL: u32 = 0x800;
+
+/// Queued mouse actions from `WndProc` while the F10 menu is open, drained on
+/// the input poll thread under `settings::state()` so `WndProc` never blocks on
+/// menu locks or GDI repaints. Hover-driven repaints are intentionally avoided
+/// because full-screen GDI repaint of the new look takes ~55-140 ms on 1080p/1440p.
+#[derive(Clone, Copy, Debug)]
+enum MouseEvent {
+    LeftClick(f32, f32),
+    RightClick,
+    Wheel(i16),
+}
+
+static MOUSE_EVENTS: Mutex<Vec<MouseEvent>> = Mutex::new(Vec::new());
+
+/// Queues a left click at normalized window coordinates `[0..=1]` while F10 is open.
+pub fn on_mouse_click(nx: f32, ny: f32) {
+    if nx.is_finite() && ny.is_finite() {
+        let mut q = MOUSE_EVENTS.lock().unwrap_or_else(|e| e.into_inner());
+        if q.len() < 32 {
+            q.push(MouseEvent::LeftClick(nx, ny));
+        }
+    }
+}
+
+/// Queues a right click (`BACK`) while F10 is open.
+pub fn on_mouse_right_click() {
+    let mut q = MOUSE_EVENTS.lock().unwrap_or_else(|e| e.into_inner());
+    if q.len() < 32 {
+        q.push(MouseEvent::RightClick);
+    }
+}
+
+/// Queues a mouse wheel delta (`WHEEL_DELTA = 120` per notch) while F10 is open.
+pub fn on_mouse_wheel(delta: i16) {
+    if delta != 0 {
+        let mut q = MOUSE_EVENTS.lock().unwrap_or_else(|e| e.into_inner());
+        if q.len() < 32 {
+            q.push(MouseEvent::Wheel(delta));
+        }
+    }
+}
+
+fn clear_mouse_queue() {
+    MOUSE_EVENTS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+}
 
 /// Whether the last press came from a pad (the new look shows its buttons).
 pub fn from_pad(pad: bool) {
@@ -71,7 +117,9 @@ impl Swallow {
     }
 
     fn any_held(&self, held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
-        (held & self.actions) != 0
+        // Directions also come from the analog stick. Physical D-pad buttons
+        // and arrow keys are already tracked by their own bits and key codes.
+        (held & self.actions & !DIRECTIONS) != 0
             || (pad_buttons & self.pad_buttons) != 0
             || self.vks.iter().any(|vk| raw_vks.contains(vk))
     }
@@ -108,6 +156,8 @@ const SENS_STEPS: &[f32] = &[
 /// Rows of the `Controls` tab: MnK options, rebindable actions, and Reset.
 #[derive(Clone, Copy, Debug)]
 enum ControlRow {
+    InputMode,
+    ButtonIcons,
     Profile,
     Enabled,
     Sensitivity,
@@ -121,6 +171,8 @@ enum ControlRow {
 
 fn control_rows() -> Vec<ControlRow> {
     let mut rows = vec![
+        ControlRow::InputMode,
+        ControlRow::ButtonIcons,
         ControlRow::Profile,
         ControlRow::Enabled,
         ControlRow::Sensitivity,
@@ -178,6 +230,8 @@ pub(super) struct Menu {
     values: Option<std::collections::BTreeMap<String, String>>,
     /// Where the cursor is in the new look.
     pub(super) look: super::look::Place,
+    /// Remainder for high-resolution mouse wheels (`WHEEL_DELTA = 120` per step).
+    wheel_rem: i32,
 }
 
 /// The menu's own file as it stands: read once, then as changed.
@@ -193,18 +247,25 @@ pub(super) fn value(s: &State, key: &str) -> Option<String> {
     }
 }
 
-/// A value of the menu's own file set (`None`: taken out) and the file written.
-pub(super) fn set_value(s: &mut State, key: &str, to: Option<&str>) {
+/// Multiple values of the menu's own file set (`None`: taken out) and written once.
+pub(super) fn set_values(s: &mut State, updates: &[(&str, Option<&str>)]) {
     let mut v = values(s);
-    match to {
-        Some(to) => v.insert(key.to_owned(), to.to_owned()),
-        None => v.remove(key),
-    };
+    for &(key, to) in updates {
+        match to {
+            Some(to) => v.insert(key.to_owned(), to.to_owned()),
+            None => v.remove(key),
+        };
+    }
     let text: String = v.iter().map(|(k, x)| format!("{k} = {x}\n")).collect();
     s.menu.values = Some(v);
     if let Err(e) = save(&super::menu_path(&s.path), &text) {
         println!("settings       menu: menu file not written ({e})");
     }
+}
+
+/// A value of the menu's own file set (`None`: taken out) and the file written.
+pub(super) fn set_value(s: &mut State, key: &str, to: Option<&str>) {
+    set_values(s, &[(key, to)]);
 }
 
 /// Whether the classic panel is shown: it is unless the menu file asks for the new look.
@@ -264,6 +325,9 @@ fn on_page(s: &State, page: usize) -> Vec<usize> {
     let mut list: Vec<usize> = (0..s.opts.len())
         .filter(|&i| s.opts[i].def.page == target)
         .collect();
+    if page == TAB_UNTESTED {
+        list.sort_by_key(|&i| super::look::untested_order(s.opts[i].def.key));
+    }
     // The first page ends with the menu's style (the way to the new look) and
     // the export and import of the settings.
     if page == TAB_PICTURE {
@@ -495,6 +559,8 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
             close(s);
         } else {
             s.menu.open = true;
+            s.menu.wheel_rem = 0;
+            clear_mouse_queue();
             super::set_menu_open(true);
             s.menu.swallow = None;
             show(s);
@@ -527,11 +593,152 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
         }
         _ => {}
     }
+    let mut dirty = false;
     if act != 0 {
         act_on(s, act);
-        if s.menu.open {
-            show(s);
+        dirty = true;
+    }
+    if s.menu.open && drain_mouse(s) {
+        dirty = true;
+    }
+    if dirty && s.menu.open {
+        show(s);
+    }
+    true
+}
+
+fn drain_mouse(s: &mut State) -> bool {
+    let mut changed = false;
+    let events: Vec<MouseEvent> = {
+        let mut q = MOUSE_EVENTS.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut *q)
+    };
+    for ev in events {
+        if !s.menu.open {
+            break;
         }
+        match ev {
+            MouseEvent::LeftClick(nx, ny) => {
+                if !classic(s) {
+                    changed |= super::look::on_mouse_click(s, nx, ny);
+                } else {
+                    changed |= classic_mouse_click(s, nx, ny);
+                }
+            }
+            MouseEvent::RightClick => {
+                s.menu.look.pad = false;
+                act_on(s, BACK);
+                changed = true;
+            }
+            MouseEvent::Wheel(delta) => {
+                s.menu.look.pad = false;
+                s.menu.wheel_rem = s.menu.wheel_rem.saturating_add(i32::from(delta));
+                let mut steps = 0i32;
+                while s.menu.wheel_rem >= 120 {
+                    s.menu.wheel_rem -= 120;
+                    steps += 1;
+                }
+                while s.menu.wheel_rem <= -120 {
+                    s.menu.wheel_rem += 120;
+                    steps -= 1;
+                }
+                if steps == 0 && delta != 0 {
+                    // Single small precision-touchpad/smooth-wheel notch: step once on sign.
+                    steps = i32::from(delta.signum());
+                    s.menu.wheel_rem = 0;
+                }
+                let dir = if steps > 0 { UP } else { DOWN };
+                for _ in 0..steps.unsigned_abs().min(5) {
+                    if !s.menu.open {
+                        break;
+                    }
+                    act_on(s, dir);
+                    changed = true;
+                }
+            }
+        }
+    }
+    changed
+}
+
+fn classic_hit_row_col(nx: f32, ny: f32) -> Option<(usize, i32)> {
+    let layout = overlay::middle_layout()?;
+    let grid = layout.grid?;
+    let [x0, y0, x1, y1] = layout.rect;
+    let rw = x1 - x0;
+    let rh = y1 - y0;
+    if rw <= 0.0 || rh <= 0.0 || nx < x0 || nx > x1 || ny < y0 || ny > y1 {
+        return None;
+    }
+    let u = (nx - x0) / rw;
+    let v = (ny - y0) / rh;
+    let row_idx = grid.rows.iter().position(|&(ry0, ry1)| v >= ry0 && v < ry1)?;
+    let col = if grid.col_w_u > 0.0 {
+        ((u - grid.margin_u) / grid.col_w_u).floor() as i32
+    } else {
+        0
+    };
+    Some((row_idx, col))
+}
+
+fn classic_list_len(s: &State, page: usize) -> usize {
+    if page == TAB_CONTROLS {
+        control_rows().len()
+    } else {
+        on_page(s, page).len()
+    }
+}
+
+fn classic_mouse_click(s: &mut State, nx: f32, ny: f32) -> bool {
+    let Some((row_idx, col)) = classic_hit_row_col(nx, ny) else {
+        return false;
+    };
+    // Row 0: title bar tabs (`[Picture] [Controls] [Untested]`).
+    if row_idx == 0 {
+        for (i, (c0, c1)) in classic_tab_columns().into_iter().enumerate() {
+            if col >= i32::from(c0) && col < i32::from(c1) {
+                if s.menu.page != i || s.menu.edit.is_some() {
+                    s.menu.page = i;
+                    s.menu.edit = None;
+                    s.menu.note = None;
+                    return true;
+                }
+                return false;
+            }
+        }
+        return false;
+    }
+    if !(3..3 + VISIBLE).contains(&row_idx) {
+        return false;
+    }
+    let page = s.menu.page;
+    let target = s.menu.top[page] + (row_idx - 3);
+    let len = classic_list_len(s, page);
+    if target >= len {
+        return false;
+    }
+    if s.menu.edit.is_some() {
+        if s.menu.cursor[page] != target {
+            s.menu.edit = None;
+            s.menu.cursor[page] = target;
+            s.menu.note = None;
+            return true;
+        }
+        if col >= i32::from(VALUE_AT) && col < i32::from(VALUE_AT + 3) {
+            act_on(s, LEFT);
+        } else if col >= i32::from(WHEN_AT.saturating_sub(4)) && col < i32::from(WHEN_AT) {
+            act_on(s, RIGHT);
+        } else {
+            act_on(s, CONFIRM);
+        }
+        return true;
+    }
+    let was_selected = s.menu.cursor[page] == target;
+    s.menu.cursor[page] = target;
+    if was_selected || col >= i32::from(VALUE_AT) {
+        act_on(s, CONFIRM);
+    } else {
+        s.menu.note = None;
     }
     true
 }
@@ -539,6 +746,9 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
 pub(super) fn close(s: &mut State) {
     s.menu.open = false;
     s.menu.look.choosing = None;
+    s.menu.wheel_rem = 0;
+    clear_mouse_queue();
+    super::look::clear_hits();
     super::set_menu_open(false);
     s.menu.edit = None;
     s.menu.rebind = None;
@@ -629,8 +839,42 @@ fn act_on(s: &mut State, act: u32) {
     keep_cursor_in_view(s);
 }
 
+fn start_choice_count(key: &str, fallback: usize) -> usize {
+    super::extra::start(key).map_or(fallback, |i| super::extra::STARTS[i].values.len())
+}
+
+fn start_edit_choice_text(key: &str, idx: usize) -> String {
+    super::extra::start(key)
+        .and_then(|i| super::extra::STARTS[i].values.get(idx))
+        .map(|v| super::extra::name(v.1).to_owned())
+        .unwrap_or_default()
+}
+
+fn start_row_info(
+    s: &State,
+    key: &str,
+    when_tag: &'static str,
+    label_key: &'static str,
+    about_key: &'static str,
+) -> (&'static str, String, &'static str, &'static str) {
+    let Some(i) = super::extra::start(key) else {
+        return ("", String::new(), "env", "");
+    };
+    let o = &super::extra::STARTS[i];
+    let at = super::extra::current(s, i);
+    let tag = if super::extra::fixed(i) { "env" } else { when_tag };
+    (
+        larp_core::i18n::text(label_key),
+        super::extra::name(o.values[at].1).to_owned(),
+        tag,
+        larp_core::i18n::text(about_key),
+    )
+}
+
 fn control_choice_count(row: ControlRow) -> usize {
     match row {
+        ControlRow::InputMode => start_choice_count("controls", 3),
+        ControlRow::ButtonIcons => start_choice_count("prompts", 4),
         ControlRow::Enabled
         | ControlRow::InvertY
         | ControlRow::WheelInvert
@@ -642,8 +886,14 @@ fn control_choice_count(row: ControlRow) -> usize {
     }
 }
 
-fn control_current_edit_idx(row: ControlRow) -> usize {
+fn control_current_edit_idx(s: &State, row: ControlRow) -> usize {
     match row {
+        ControlRow::InputMode => {
+            super::extra::start("controls").map_or(0, |i| super::extra::current(s, i))
+        }
+        ControlRow::ButtonIcons => {
+            super::extra::start("prompts").map_or(0, |i| super::extra::current(s, i))
+        }
         ControlRow::Profile => mouse::Profile::ALL
             .iter()
             .position(|&p| p == mouse::profile())
@@ -665,6 +915,8 @@ fn control_current_edit_idx(row: ControlRow) -> usize {
 
 fn control_edit_choice_text(row: ControlRow, idx: usize) -> String {
     match row {
+        ControlRow::InputMode => start_edit_choice_text("controls", idx),
+        ControlRow::ButtonIcons => start_edit_choice_text("prompts", idx),
         ControlRow::Profile => mouse::Profile::ALL[idx.min(mouse::Profile::ALL.len() - 1)]
             .label()
             .to_owned(),
@@ -699,6 +951,36 @@ fn control_edit_choice_text(row: ControlRow, idx: usize) -> String {
 
 fn apply_control_edit(s: &mut State, row: ControlRow, idx: usize) {
     let res = match row {
+        ControlRow::InputMode | ControlRow::ButtonIcons => {
+            let (key, label_key, suffix) = match row {
+                ControlRow::InputMode => (
+                    "controls",
+                    "look.start.controls.label",
+                    "live; button icons update on restart",
+                ),
+                _ => (
+                    "prompts",
+                    "look.start.prompts.label",
+                    larp_core::i18n::text("look.console.next"),
+                ),
+            };
+            let Some(i) = super::extra::start(key) else {
+                return;
+            };
+            if super::extra::fixed(i) {
+                s.menu.note = Some(larp_core::i18n::text("look.start.fixed").to_owned());
+                return;
+            }
+            if super::extra::current(s, i) != idx {
+                super::extra::set(s, i, idx);
+            }
+            let choice = start_edit_choice_text(key, idx);
+            s.menu.note = Some(format!(
+                "{} -> {choice} ({suffix})",
+                larp_core::i18n::text(label_key)
+            ));
+            return;
+        }
         ControlRow::Profile => {
             let p = mouse::Profile::ALL[idx.min(mouse::Profile::ALL.len() - 1)];
             if p == mouse::profile() {
@@ -842,10 +1124,27 @@ fn act_on_controls(s: &mut State, act: u32) {
         s.menu.page = (TAB_CONTROLS + 1) % PAGE_COUNT;
     } else if act & CONFIRM != 0 {
         match cur {
+            ControlRow::InputMode => {
+                if super::extra::start("controls").is_some_and(super::extra::fixed) {
+                    s.menu.note = Some(larp_core::i18n::text("look.start.fixed").to_owned());
+                } else {
+                    s.menu.edit = Some(control_current_edit_idx(s, cur));
+                }
+            }
+            ControlRow::ButtonIcons => {
+                if super::extra::start("prompts").is_some_and(super::extra::fixed) {
+                    s.menu.note = Some(larp_core::i18n::text("look.start.fixed").to_owned());
+                } else {
+                    s.menu.edit = Some(control_current_edit_idx(s, cur));
+                }
+            }
             ControlRow::Enabled if mouse::controls_mode() == mouse::ControlsMode::Pad => {
-                s.menu.note = Some(
-                    "Fixed by LARP_CONTROLS=pad in the environment: not changed here.".to_owned(),
-                );
+                let msg = if super::extra::start("controls").is_some_and(super::extra::fixed) {
+                    "Fixed by LARP_CONTROLS=pad in the environment: not changed here."
+                } else {
+                    "Disabled while Input mode is Gamepad. Change Input mode above to Auto or Mouse & keyboard."
+                };
+                s.menu.note = Some(msg.to_owned());
             }
             ControlRow::Bind(control_idx) => {
                 mouse::set_capturing_rebind(true);
@@ -858,7 +1157,7 @@ fn act_on_controls(s: &mut State, act: u32) {
                 );
             }
             _ => {
-                s.menu.edit = Some(control_current_edit_idx(cur));
+                s.menu.edit = Some(control_current_edit_idx(s, cur));
             }
         }
     } else if act & BACK != 0 {
@@ -868,23 +1167,12 @@ fn act_on_controls(s: &mut State, act: u32) {
     keep_cursor_in_view(s);
 }
 
-/// The file's value of option `o` becomes `to`: written to the file at
-/// once, and given to the title at once or at the next start.
-pub(super) fn change(s: &mut State, o: usize, to: Pick) {
-    let opt = &mut s.opts[o];
-    if opt.wanted == to {
-        return;
-    }
-    let (was, def) = (opt.text(opt.wanted), opt.def);
+fn stage_opt_change(opt: &mut super::Opt, file: &mut file::File, live: bool, to: Pick) -> String {
+    let def = opt.def;
     opt.wanted = to;
     let text = to.map_or("default", |i| def.choices[i].text);
-    s.file.set(def.key, text, def.page);
-    let saved = match save(&s.path, &s.file.text()) {
-        Ok(()) => format!("written to {}", s.path.display()),
-        Err(e) => format!("not written to {} ({e})", s.path.display()),
-    };
-    let opt = &mut s.opts[o];
-    let when = match opt.when(s.live) {
+    file.set(def.key, text, def.page);
+    match opt.when(live) {
         w @ (When::Now | When::Reset) if !def.target.in_block() => {
             opt.running = to;
             super::ours(def.target, to.map(|i| def.choices[i].value));
@@ -906,12 +1194,51 @@ pub(super) fn change(s: &mut State, o: usize, to: Pick) {
             .to_owned()
         }
         When::Start(why) => format!("at the next start ({why})"),
+    }
+}
+
+/// Applies a batch of option changes, writes the settings file once, and
+/// forwards every live/queued update identically to [`change`]. Returns how
+/// many options changed.
+pub(super) fn change_many(s: &mut State, changes: &[(usize, Pick)]) -> usize {
+    let mut changed = 0usize;
+    for &(o, to) in changes {
+        let opt = &mut s.opts[o];
+        if opt.wanted == to {
+            continue;
+        }
+        changed += 1;
+        let _ = stage_opt_change(opt, &mut s.file, s.live, to);
+    }
+    if changed == 0 {
+        return 0;
+    }
+    let saved = match save(&s.path, &s.file.text()) {
+        Ok(()) => format!("written to {}", s.path.display()),
+        Err(e) => format!("not written to {} ({e})", s.path.display()),
+    };
+    println!("settings       menu: applied {changed} batched option changes; {saved}");
+    changed
+}
+
+/// The file's value of option `o` becomes `to`: written to the file at
+/// once, and given to the title at once or at the next start.
+pub(super) fn change(s: &mut State, o: usize, to: Pick) {
+    let opt = &mut s.opts[o];
+    if opt.wanted == to {
+        return;
+    }
+    let (was, def) = (opt.text(opt.wanted), opt.def);
+    let when = stage_opt_change(opt, &mut s.file, s.live, to);
+    let saved = match save(&s.path, &s.file.text()) {
+        Ok(()) => format!("written to {}", s.path.display()),
+        Err(e) => format!("not written to {} ({e})", s.path.display()),
     };
     println!(
         "settings       menu: {} {} -> {}, {when}; {saved}",
         def.key,
         was,
-        opt.text(to)
+        s.opts[o].text(to)
     );
 }
 
@@ -999,18 +1326,34 @@ pub(super) fn setting_about(def: &larp_game::settings::Setting) -> &str {
     larp_core::i18n::lookup(&key).unwrap_or(def.about)
 }
 
-fn title_row(page: usize) -> Row {
-    let mut title = vec![span(1, larp_core::i18n::text("menu.title"), Tone::Heading)];
-    let page_names = [
+fn classic_tab_names() -> [&'static str; PAGE_COUNT] {
+    [
         larp_core::i18n::text("menu.page.picture"),
         larp_core::i18n::lookup("menu.page.controls").unwrap_or("Controls"),
         larp_core::i18n::text("menu.page.untested"),
-    ];
+    ]
+}
+
+fn classic_tab_columns() -> [(u16, u16); PAGE_COUNT] {
+    let page_names = classic_tab_names();
     let tabs_width: u16 = page_names
         .iter()
         .map(|name| larp_core::i18n::display_width(name) as u16 + 4)
         .sum();
     let mut column = (COLUMNS - 2).saturating_sub(tabs_width);
+    let mut cols = [(0u16, 0u16); PAGE_COUNT];
+    for (i, name) in page_names.iter().enumerate() {
+        let width = larp_core::i18n::display_width(name) as u16 + 4;
+        cols[i] = (column, column + width);
+        column += width;
+    }
+    cols
+}
+
+fn title_row(page: usize) -> Row {
+    let mut title = vec![span(1, larp_core::i18n::text("menu.title"), Tone::Heading)];
+    let page_names = classic_tab_names();
+    let cols = classic_tab_columns();
     for (i, name) in page_names.iter().enumerate() {
         let tone = if i == page { Tone::Value } else { Tone::Dim };
         let text = if i == page {
@@ -1018,16 +1361,31 @@ fn title_row(page: usize) -> Row {
         } else {
             format!(" {name} ")
         };
-        let width = larp_core::i18n::display_width(&text) as u16 + 2;
-        title.push(span(column, text, tone));
-        column += width;
+        title.push(span(cols[i].0, text, tone));
     }
     row(Band::Title, title)
 }
 
-fn control_row_info(item: ControlRow) -> (&'static str, String, &'static str, &'static str) {
+fn control_row_info(
+    s: &State,
+    item: ControlRow,
+) -> (&'static str, String, &'static str, &'static str) {
     let on_off = |v: bool| if v { "on".to_owned() } else { "off".to_owned() };
     match item {
+        ControlRow::InputMode => start_row_info(
+            s,
+            "controls",
+            "now",
+            "look.start.controls.label",
+            "look.start.controls.about",
+        ),
+        ControlRow::ButtonIcons => start_row_info(
+            s,
+            "prompts",
+            "restart",
+            "look.start.prompts.label",
+            "look.start.prompts.about",
+        ),
         ControlRow::Profile => (
             "Controls profile",
             mouse::profile().label().to_owned(),
@@ -1038,11 +1396,15 @@ fn control_row_info(item: ControlRow) -> (&'static str, String, &'static str, &'
             "Mouse & keyboard",
             on_off(mouse::live_enabled()),
             if mouse::controls_mode() == mouse::ControlsMode::Pad {
-                "env"
+                if super::extra::start("controls").is_some_and(super::extra::fixed) {
+                    "env"
+                } else {
+                    "pad"
+                }
             } else {
                 "now"
             },
-            "Enable PC mouse & keyboard input (controllers still work; LARP_CONTROLS=pad locks off).",
+            "Enable PC mouse & keyboard input (switch Input mode above to Auto/M&K when in Gamepad mode).",
         ),
         ControlRow::Sensitivity => (
             "Mouse sensitivity",
@@ -1124,11 +1486,11 @@ fn show_controls(s: &State) {
             continue;
         };
         let selected = top + slot == at;
-        let (label, value, tag, _) = control_row_info(item);
+        let (label, value, tag, _) = control_row_info(s, item);
         let label_tone = if selected { Tone::Heading } else { Tone::Text };
         let mut spans = vec![span(LABEL_AT, label, label_tone)];
         let tag_tone = match tag {
-            "env" => Tone::Fixed,
+            "env" | "pad" => Tone::Fixed,
             "restart" => Tone::Later,
             _ => Tone::Now,
         };
@@ -1159,7 +1521,7 @@ fn show_controls(s: &State) {
     rows.push(rule());
     let selected_about = list
         .get(at)
-        .map(|&item| control_row_info(item).3)
+        .map(|&item| control_row_info(s, item).3)
         .unwrap_or("");
     let mut about = wrap(selected_about, (COLUMNS - 2) as usize);
     about.resize(ABOUT_ROWS, String::new());
@@ -1395,6 +1757,242 @@ fn show_classic(s: &State) {
 }
 
 #[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_state(dir: &std::path::Path) -> State {
+        std::fs::create_dir_all(dir).unwrap();
+        let settings_path = dir.join("settings.ini");
+        let default_ini = file::default_text();
+        std::fs::write(&settings_path, &default_ini).unwrap();
+        let file = file::File::parse(&default_ini);
+        let opts = larp_game::settings::SETTINGS
+            .iter()
+            .map(|def| super::super::Opt {
+                def,
+                wanted: None,
+                running: None,
+                queued: None,
+                title: None,
+                env: None,
+            })
+            .collect();
+        State {
+            path: settings_path,
+            file,
+            opts,
+            menu: Menu::default(),
+            manager: None,
+            live: false,
+            applied: false,
+        }
+    }
+
+    #[test]
+    fn set_values_updates_and_removes_multiple_keys_in_one_write() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("larp-menu-set-values-{}-{stamp}", std::process::id()));
+        let mut s = test_state(&dir);
+
+        set_values(&mut s, &[("a", Some("1")), ("b", Some("2")), ("c", Some("3"))]);
+        assert_eq!(value(&s, "a").as_deref(), Some("1"));
+        assert_eq!(value(&s, "b").as_deref(), Some("2"));
+        assert_eq!(value(&s, "c").as_deref(), Some("3"));
+
+        set_values(&mut s, &[("a", Some("10")), ("b", None), ("d", Some("4"))]);
+        assert_eq!(value(&s, "a").as_deref(), Some("10"));
+        assert_eq!(value(&s, "b"), None);
+        assert_eq!(value(&s, "c").as_deref(), Some("3"));
+        assert_eq!(value(&s, "d").as_deref(), Some("4"));
+
+        let disk = std::fs::read_to_string(super::super::menu_path(&s.path)).unwrap();
+        assert_eq!(disk, "a = 10\nc = 3\nd = 4\n");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn change_many_batches_file_writes_and_skips_unchanged_options() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("larp-menu-change-many-{}-{stamp}", std::process::id()));
+        let mut s = test_state(&dir);
+
+        let lod_idx = s.opts.iter().position(|o| o.def.key == "object_detail_distance").unwrap();
+        let water_idx = s.opts.iter().position(|o| o.def.key == "water_quality").unwrap();
+        let lod_half = super::super::parse(s.opts[lod_idx].def, "0.5").unwrap();
+        let water_low = super::super::parse(s.opts[water_idx].def, "low").unwrap();
+
+        assert_eq!(change_many(&mut s, &[(lod_idx, None), (water_idx, None)]), 0);
+        assert_eq!(change_many(&mut s, &[(lod_idx, lod_half), (water_idx, water_low)]), 2);
+        assert_eq!(change_many(&mut s, &[(lod_idx, lod_half), (water_idx, None)]), 1);
+
+        let disk = std::fs::read_to_string(&s.path).unwrap();
+        assert!(disk.contains("object_detail_distance = 0.5"));
+        assert!(disk.contains("water_quality = default"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn change_many_live_state_matches_change_semantics_and_requeues_default_taa() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir_batch = std::env::temp_dir().join(format!(
+            "larp-menu-change-many-live-batch-{}-{stamp}",
+            std::process::id()
+        ));
+        let dir_single = std::env::temp_dir().join(format!(
+            "larp-menu-change-many-live-single-{}-{stamp}",
+            std::process::id()
+        ));
+        let mut s_batch = test_state(&dir_batch);
+        let mut s_single = test_state(&dir_single);
+        s_batch.live = true;
+        s_single.live = true;
+
+        let opt_idx = |s: &State, key: &str| s.opts.iter().position(|o| o.def.key == key).unwrap();
+        let parse_pick = |s: &State, idx: usize, raw: &str| {
+            super::super::parse(s.opts[idx].def, raw).unwrap()
+        };
+
+        let sharpen_idx = opt_idx(&s_batch, "upscaler_sharpening");
+        let lod_idx = opt_idx(&s_batch, "object_detail_distance");
+        let shadow_idx = opt_idx(&s_batch, "shadow_soft_shadows");
+        let res_idx = opt_idx(&s_batch, "resolution");
+        let upscaler_idx = opt_idx(&s_batch, "upscaler");
+        let taa_idx = opt_idx(&s_batch, "taa");
+
+        let sharpen_half = parse_pick(&s_batch, sharpen_idx, "0.5");
+        let lod_half = parse_pick(&s_batch, lod_idx, "0.5");
+        let shadow_high = parse_pick(&s_batch, shadow_idx, "high");
+        let res_1080p = parse_pick(&s_batch, res_idx, "1920x1080");
+        let upscaler_fsr = parse_pick(&s_batch, upscaler_idx, "fsr");
+        let upscaler_dlss = parse_pick(&s_batch, upscaler_idx, "dlss");
+        let taa_on = parse_pick(&s_batch, taa_idx, "1");
+
+        // Batch When::Now (both layer-owned and block-backed), When::Reset, When::Start,
+        // and an upscaler change alongside default TAA (None).
+        let batch = [
+            (sharpen_idx, sharpen_half),
+            (lod_idx, lod_half),
+            (shadow_idx, shadow_high),
+            (res_idx, res_1080p),
+            (upscaler_idx, upscaler_fsr),
+            (taa_idx, None),
+        ];
+
+        QUEUED.store(false, std::sync::atomic::Ordering::Release);
+        super::super::reset_save_count();
+        let changed = change_many(&mut s_batch, &batch);
+        assert_eq!(changed, 5);
+        assert_eq!(super::super::save_count(), 1);
+        assert!(QUEUED.load(std::sync::atomic::Ordering::Acquire));
+
+        assert_eq!(s_batch.opts[sharpen_idx].wanted, sharpen_half);
+        assert_eq!(s_batch.opts[sharpen_idx].running, sharpen_half);
+        assert_eq!(s_batch.opts[sharpen_idx].queued, None);
+        assert!((larp_gpu::sharpen::strength() - 0.5).abs() < 1e-6);
+
+        assert_eq!(s_batch.opts[lod_idx].wanted, lod_half);
+        assert_eq!(s_batch.opts[lod_idx].running, None);
+        assert_eq!(s_batch.opts[lod_idx].queued, Some(lod_half));
+
+        assert_eq!(s_batch.opts[shadow_idx].wanted, shadow_high);
+        assert_eq!(s_batch.opts[shadow_idx].running, None);
+        assert_eq!(s_batch.opts[shadow_idx].queued, Some(shadow_high));
+
+        assert_eq!(s_batch.opts[res_idx].wanted, res_1080p);
+        assert_eq!(s_batch.opts[res_idx].running, None);
+        assert_eq!(s_batch.opts[res_idx].queued, None);
+
+        assert_eq!(s_batch.opts[upscaler_idx].wanted, upscaler_fsr);
+        assert_eq!(s_batch.opts[taa_idx].wanted, None);
+        assert_eq!(s_batch.opts[taa_idx].running, None);
+        assert_eq!(s_batch.opts[taa_idx].queued, None);
+
+        QUEUED.store(false, std::sync::atomic::Ordering::Release);
+        larp_gpu::sharpen::ask(0.0);
+        super::super::reset_save_count();
+        for &(idx, pick) in &batch {
+            change(&mut s_single, idx, pick);
+        }
+        assert_eq!(super::super::save_count(), 5);
+        assert!(QUEUED.load(std::sync::atomic::Ordering::Acquire));
+        assert!((larp_gpu::sharpen::strength() - 0.5).abs() < 1e-6);
+
+        for (batch_opt, single_opt) in s_batch.opts.iter().zip(s_single.opts.iter()) {
+            assert_eq!(
+                batch_opt.wanted, single_opt.wanted,
+                "wanted mismatch for {}",
+                batch_opt.def.key
+            );
+            assert_eq!(
+                batch_opt.running, single_opt.running,
+                "running mismatch for {}",
+                batch_opt.def.key
+            );
+            assert_eq!(
+                batch_opt.queued, single_opt.queued,
+                "queued mismatch for {}",
+                batch_opt.def.key
+            );
+        }
+        assert_eq!(
+            std::fs::read_to_string(&s_batch.path).unwrap(),
+            std::fs::read_to_string(&s_single.path).unwrap()
+        );
+
+        // Verify an explicit TAA override in the same batch matches sequential change() semantics.
+        let override_batch = [(upscaler_idx, upscaler_dlss), (taa_idx, taa_on)];
+        super::super::reset_save_count();
+        assert_eq!(change_many(&mut s_batch, &override_batch), 2);
+        assert_eq!(super::super::save_count(), 1);
+        for &(idx, pick) in &override_batch {
+            change(&mut s_single, idx, pick);
+        }
+        assert_eq!(s_batch.opts[taa_idx].wanted, taa_on);
+        assert_eq!(s_batch.opts[taa_idx].queued, Some(taa_on));
+        assert_eq!(s_batch.opts[taa_idx].wanted, s_single.opts[taa_idx].wanted);
+        assert_eq!(s_batch.opts[taa_idx].running, s_single.opts[taa_idx].running);
+        assert_eq!(s_batch.opts[taa_idx].queued, s_single.opts[taa_idx].queued);
+        assert_eq!(
+            std::fs::read_to_string(&s_batch.path).unwrap(),
+            std::fs::read_to_string(&s_single.path).unwrap()
+        );
+
+        QUEUED.store(false, std::sync::atomic::Ordering::Release);
+        larp_gpu::sharpen::ask(0.0);
+        larp_gpu::dlss::ask_upscaler(None);
+        std::fs::remove_dir_all(&dir_batch).unwrap();
+        std::fs::remove_dir_all(&dir_single).unwrap();
+    }
+
+    #[test]
+    fn classic_untested_page_follows_untested_order() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("larp-menu-untested-order-{}-{stamp}", std::process::id()));
+        let s = test_state(&dir);
+
+        let list = on_page(&s, TAB_UNTESTED);
+        let orders: Vec<usize> = list
+            .iter()
+            .map(|&i| super::super::look::untested_order(s.opts[i].def.key))
+            .collect();
+        assert!(orders.windows(2).all(|w| w[0] < w[1]));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+#[cfg(test)]
 mod release_tests {
     use super::*;
 
@@ -1502,6 +2100,8 @@ mod swallow_tests {
 mod dialog_cap_tests {
     use super::*;
 
+    static STATE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
     fn install(menu: Menu) {
         *super::super::state() = Some(super::super::State {
             path: std::path::PathBuf::new(),
@@ -1516,7 +2116,9 @@ mod dialog_cap_tests {
 
     fn take_state() -> super::super::State {
         let s = super::super::state().take().expect("the installed state");
-        super::super::set_menu_open(false);
+        if s.menu.open {
+            super::super::set_menu_open(false);
+        }
         s
     }
 
@@ -1525,6 +2127,7 @@ mod dialog_cap_tests {
     /// a new press.
     #[test]
     fn a_key_still_held_when_the_dialog_wait_hits_its_cap_does_not_fire() {
+        let _guard = STATE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         for (action, vks) in [(TOGGLE, &[0x79u8][..]), (CONFIRM, &[0x0Du8][..])] {
             let mut menu = Menu::default();
             let now = Instant::now();
@@ -1540,5 +2143,84 @@ mod dialog_cap_tests {
             assert!(!s.menu.open, "a held key opened the menu: {action:#x}");
             assert!(s.menu.dialog_release.is_none());
         }
+    }
+
+    #[test]
+    fn classic_tab_columns_are_ordered_and_fit_within_panel() {
+        let cols = classic_tab_columns();
+        assert_eq!(cols.len(), PAGE_COUNT);
+        for i in 0..PAGE_COUNT {
+            assert!(cols[i].0 < cols[i].1);
+            assert!(cols[i].1 <= COLUMNS);
+            if i + 1 < PAGE_COUNT {
+                assert!(cols[i].1 <= cols[i + 1].0);
+            }
+        }
+    }
+
+    #[test]
+    fn right_click_closes_open_menu_and_clears_queue() {
+        let _guard = STATE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut menu = Menu::default();
+        menu.open = true;
+        install(menu);
+        super::super::set_menu_open(true);
+        clear_mouse_queue();
+        on_mouse_right_click();
+        assert!(input_with_state(0, 0, &[]));
+        let s = take_state();
+        assert!(!s.menu.open, "right click should close the F10 menu");
+    }
+}
+
+#[cfg(test)]
+mod controls_mode_tests {
+    use super::*;
+
+    #[test]
+    fn classic_controls_tab_switches_input_mode_live_and_marks_tags() {
+        let _guard = mouse::lock_controls_mode_for_test();
+        if super::super::extra::start("controls").is_some_and(super::super::extra::fixed) {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("larp-menu-controls-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("a scratch folder");
+        let mut s = State {
+            path: dir.join("settings.ini"),
+            file: super::super::file::File::parse(&super::super::file::default_text()),
+            opts: Vec::new(),
+            menu: Default::default(),
+            manager: None,
+            live: false,
+            applied: false,
+        };
+
+        assert_eq!(control_choice_count(ControlRow::InputMode), 3);
+        assert_eq!(control_choice_count(ControlRow::ButtonIcons), 4);
+        assert_eq!(control_row_info(&s, ControlRow::InputMode).2, "now");
+        assert_eq!(control_row_info(&s, ControlRow::ButtonIcons).2, "restart");
+
+        apply_control_edit(&mut s, ControlRow::InputMode, 2);
+        assert_eq!(mouse::controls_mode(), mouse::ControlsMode::Pad);
+        assert_eq!(control_row_info(&s, ControlRow::Enabled).2, "pad");
+        assert!(s.menu.note.as_deref().is_some_and(|n| n.contains("live; button icons update on restart")));
+
+        let enabled_idx = control_rows()
+            .iter()
+            .position(|r| matches!(r, ControlRow::Enabled))
+            .expect("Enabled row");
+        s.menu.cursor[TAB_CONTROLS] = enabled_idx;
+        act_on_controls(&mut s, CONFIRM);
+        assert_eq!(
+            s.menu.note.as_deref(),
+            Some("Disabled while Input mode is Gamepad. Change Input mode above to Auto or Mouse & keyboard.")
+        );
+
+        apply_control_edit(&mut s, ControlRow::InputMode, 1);
+        assert_eq!(mouse::controls_mode(), mouse::ControlsMode::Mnk);
+        assert_eq!(control_row_info(&s, ControlRow::Enabled).2, "now");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1365,6 +1365,15 @@ pub struct Hooks {
     pub audio_mix_unlock: Option<AudioMixUnlock>,
     pub spatial_audio_init: Option<SpatialAudioInit>,
     pub first_person: Option<FirstPerson>,
+    /// From SAS CNF LARP LAUNCHER 1.4.2 (SASKOMANDO, GPL-3.0, its `sas` branch, 3c3ed03):
+    /// the jump to where the title turns the last frame's camera towards
+    /// this one when the turn between them is above a rate (about 330
+    /// degrees a second) times the frame's time. The motion vectors are made
+    /// from that last camera, so a fast turn's are far too short (at 30
+    /// degrees a frame 105 pixels where 530 are true), and the upscaler and
+    /// frame generation draw things twice and break up what the camera
+    /// follows. Made nops of its length: the way of a slow turn.
+    pub turn_limit: Option<Load>,
     /// Offsets in the image of `mov r8d, 10h` (`41 B8 10 00 00 00`), the
     /// alignment each function that uploads a constant buffer passes to
     /// the transient pool's allocator for it: the deferred uploads
@@ -2102,7 +2111,14 @@ const HOOKS: &[Hooks] = &[Hooks {
         select: Function { rva: 0x83_17A0, entry: &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53], rip_relative: &[] },
         view_state: 0x507_3C20,
         view_mode_at: 0x98,
+        // push rsi; push rbx; sub rsp, 0x98.
+        finalize: Function { rva: 0x420_C260, entry: &[0x56, 0x53, 0x48, 0x81, 0xEC, 0x98, 0x00, 0x00, 0x00], rip_relative: &[] },
+        vfov_at: 0x70,
+        fov_mult_at: 0x4464,
+        zoom_x_at: 0x1B20,
     }),
+    // ja +326h becomes nops.
+    turn_limit: Some(Load { rva: 0x87_52D4, old: &[0x0F, 0x87, 0x26, 0x03, 0, 0], new: &[0x90; 6] }),
 }];
 
 /// The title's first-person view, which no control of its reaches
@@ -2113,18 +2129,10 @@ const HOOKS: &[Hooks] = &[Hooks {
 /// +0xBEE) leaves the camera at the hips; the class
 /// `camFirstPersonOrFreeCam` (factory title+0x3236360) ships no metadata.
 ///
-/// Its field of view stays the title's (issue #490): the hook holds a view
-/// mode and reaches nothing of the camera picked. The one field of view
-/// the layer knows is the drawn frame's in [`Viewports`] (`perspective`),
-/// a copy the title has made by then: nothing is known to make a
-/// projection from it, and a value there other than the upscaler
-/// dispatch's has frame generation leave the frame out
-/// (`larp_gpu::dlssfg` `View::of`). Not found yet: where the picked camera,
-/// or its metadata, holds the field of view its frame is made from, on the
-/// camera thread; and whether on foot and at the wheel it is the same
-/// field (`larp_hle::vehicle` `seat` tells the two apart, while one of its
-/// own options is on). Written there, the record and the dispatch follow
-/// by the title's own path.
+/// Its field of view (issue #490) is written at `cam + vfov_at` inside the
+/// first-person modular camera's finalize routine (`finalize`, on the title's
+/// camera thread), before the title builds projection matrices or dispatches
+/// upscalers and frame generation.
 #[derive(Debug, Clone, Copy)]
 pub struct FirstPerson {
     /// The camera selector, on the title's camera thread: it picks the
@@ -2137,6 +2145,15 @@ pub struct FirstPerson {
     /// that holds the view mode, a u32 at `view_mode_at` in it.
     pub view_state: usize,
     pub view_mode_at: usize,
+    /// Finalize routine for the first-person modular camera (`rcx` is the
+    /// camera object). Writes vertical FOV in degrees to `rcx + vfov_at`.
+    pub finalize: Function,
+    /// Byte offset of the vertical FOV `f32` (in degrees) on the camera object.
+    pub vfov_at: usize,
+    /// Byte offset of the camera's FOV multiplier `f32` (`~1.0` when unzoomed hipfire).
+    pub fov_mult_at: usize,
+    /// Byte offset of the horizontal zoom look scale `f32` (`~1.0` when unzoomed).
+    pub zoom_x_at: usize,
 }
 
 /// The hooks of the build with this BLAKE3 hash, if we have any for it.
@@ -2193,5 +2210,22 @@ mod tests {
             &[0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x53]
         );
         assert_eq!(s.force_stereo_rva, 0x9AE_A534);
+    }
+
+    /// The turn limit is one `ja rel32` made nops of the same length: the way
+    /// of a slow turn, with nothing else in the function moved.
+    #[test]
+    fn the_turn_limit_is_a_ja_made_nops_of_its_length() {
+        for h in HOOKS {
+            let Some(l) = h.turn_limit else { continue };
+            assert_eq!(l.old.len(), l.new.len());
+            assert_eq!(l.old[..2], [0x0F, 0x87], "a ja rel32");
+            assert!(l.new.iter().all(|&b| b == 0x90));
+        }
+        let l = hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
+            .and_then(|h| h.turn_limit)
+            .expect("1.0.2.1 turn_limit entry");
+        assert_eq!(l.rva, 0x87_52D4);
+        assert_eq!(l.old, [0x0F, 0x87, 0x26, 0x03, 0x00, 0x00]);
     }
 }

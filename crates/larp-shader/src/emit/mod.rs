@@ -123,7 +123,10 @@ use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 
 pub use sampler::StaticSampler;
-pub use lower::{bvh_fences_enabled, coherent_views_enabled, heap_first_lane_enabled, host_uses_wave32, set_host_amd, set_host_max_wave};
+pub use lower::{
+    bvh_fences_enabled, coherent_views_enabled, heap_first_lane_enabled, host_is_rdna4, host_uses_wave32,
+    pin_host_rdna4, rdna4_f16_enabled, set_host_amd, set_host_max_wave, set_host_rdna4,
+};
 pub use rect::rect_list_gs;
 pub use shader::{
     BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,
@@ -247,6 +250,8 @@ pub fn join_edges() -> bool {
 ///   which half has a lane (where every lane has one).
 ///   64 one read for one place of a buffer the program cannot change,
 ///   over the blocks above it.
+///   128 merges contiguous provably non-wrapping scalar `rawBufferLoad.f32`
+///   calls into wide loads.
 ///
 /// Part of the translation: the shader cache keys on it (`larp-gpu`'s
 /// does).
@@ -357,8 +362,10 @@ pub struct HostShader {
     pub constant_reads: Vec<(u8, u32, u32, u32)>,
     /// The table entries (root parameter, entry) whose dword the program
     /// takes as a view's heap slot alone: it reads the view's descriptor as
-    /// numbers (its size), or reads or writes the view through a handle that
-    /// is no raw shader view's. With
+    /// numbers (its size), reads or writes the view through a handle that
+    /// is no raw shader view's, or (for the programs
+    /// `by_hash::BOUNDED_SCALAR_READS` names) needs its bounds for a scalar
+    /// buffer read at an offset the code computes. With
     /// [`EVERY_ENTRY`] for the entry: any entry of the table (it reaches
     /// the table for such a use at a place its code does not fix). At
     /// every other entry the host may name a buffer view's bytes where they
@@ -639,6 +646,38 @@ pub fn no_live_quads_key() -> Option<String> {
     no_live_quads().key(live_quads_host())
 }
 
+/// `LARP_KILLS_GO_ON`: the pixel programs whose killed lanes go on with their quad
+/// ([`structure::live_quad_sources`]) that are translated with every lane going on past the
+/// kill, the killed ones until the export ([`lower::with_kills_going_on`]). Read as
+/// `LARP_NO_LIVE_QUADS` is (`0`, `all`, a list of program hashes); unset, none. It wins over
+/// `LARP_NO_LIVE_QUADS` for the programs it takes.
+///
+/// A third form beside the two of [`NoLiveQuads`]: as the first, a lane that goes on past a
+/// kill has its quad partners, so a sample past the kill has its derivatives (with the lanes
+/// leaving at the kill, the form an AMD host takes, it has not: the level of detail of a
+/// texture sampled past a kill is undefined in the pixels beside a killed one, which shows as
+/// coarse blocks around alpha-tested foliage); as the second, no lane reads the live bits of
+/// its quad (`isHelperLane`, four `QuadReadLaneAt`) and none leaves at the kill: the two
+/// things the first form does where the AMD Windows driver removed the device (#353).
+fn kills_go_on() -> &'static NoLiveQuads {
+    static ASKED: std::sync::OnceLock<NoLiveQuads> = std::sync::OnceLock::new();
+    ASKED.get_or_init(|| read_kills_go_on(std::env::var("LARP_KILLS_GO_ON").ok().as_deref()))
+}
+
+/// [`NoLiveQuads`] of a `LARP_KILLS_GO_ON` value: read as `LARP_NO_LIVE_QUADS` is, but with no
+/// default by host: unset or not readable, it takes no program on any host.
+fn read_kills_go_on(value: Option<&str>) -> NoLiveQuads {
+    match read_no_live_quads(value).0 {
+        NoLiveQuads::ByHost => NoLiveQuads::None,
+        asked => asked,
+    }
+}
+
+/// `LARP_KILLS_GO_ON` as read, for the log: `all`, a list of hashes, or nothing.
+pub fn kills_go_on_key() -> Option<String> {
+    kills_go_on().key(false)
+}
+
 /// The host [`NoLiveQuads::ByHost`] takes programs on: an AMD card under Windows only. The
 /// device losses it avoids were AMD's Windows driver's (`amdxc64`); under Wine the programs go
 /// to vkd3d-proton and RADV/ACO, which run the first form, and the other form there gives the
@@ -658,6 +697,16 @@ pub fn translate_leaving_at_kills(container: &[u8]) -> Result<HostShader, Shader
     structure::without_live_quads(|| translate_structured(&c, &native, &p))
 }
 
+/// [`translate`] with every lane of a pixel program going on past its kills, whatever the
+/// switches say: the form `LARP_KILLS_GO_ON` picks, for tools and tests.
+pub fn translate_going_on_past_kills(container: &[u8]) -> Result<HostShader, ShaderError> {
+    let c = Container::parse(container)?;
+    let native = translated_program(&c)?;
+    let p = crate::spill::build(&native)?;
+    FELL_BACK.with(|f| f.set(None));
+    lower::with_kills_going_on(|| translate_structured(&c, &native, &p))
+}
+
 /// [`translate`] of the program built. A pixel program whose killed lanes go on with their
 /// quad ([`structure::live_quad_sources`]) and does not translate so is translated with them
 /// leaving at the kill ([`structure::without_live_quads`]), as before they went on; so is
@@ -667,6 +716,17 @@ fn translate_built(c: &Container, native: &NativeProgram, p: &ir::Program) -> Re
     if native.stage != HwStage::Ps {
         // Whole-quad mode is a pixel program's: no other stage has a kill that goes on.
         return structure::without_live_quads(|| translate_structured(c, native, p));
+    }
+    if kills_go_on().takes(false, by_hash::hash(c)) && !structure::live_quad_sources(p).is_empty() {
+        // Every lane goes on past the kills; a program that does not translate so leaves at
+        // them, as one that does not translate in the first form does.
+        return match lower::with_kills_going_on(|| translate_structured(c, native, p)) {
+            Err(e) => {
+                FELL_BACK.with(|f| f.set(Some(e)));
+                structure::without_live_quads(|| translate_structured(c, native, p))
+            }
+            r => r,
+        };
     }
     if no_live_quads().takes(live_quads_host(), by_hash::hash(c)) && !structure::live_quad_sources(p).is_empty() {
         return structure::without_live_quads(|| translate_structured(c, native, p));
@@ -1062,6 +1122,13 @@ fn emit_forms(
 thread_local! {
     /// How many branches the last [`widen`] on this thread took wave-wide, for tests.
     pub(super) static WIDENED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many rounds (structure, lowering) the last [`widen`] on this thread made, for tests.
+    pub(super) static WIDEN_ROUNDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// [`widen`] without its guess of the inner branches ([`inner_lane_branches`]), for tests.
+    pub(super) static NO_GUESS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// [`widen`] with the passes of the round that tries its guess refusing that round, as a
+    /// structure pass would a guessed branch whose lane conditions grow too large, for tests.
+    pub(super) static REFUSE_TRIAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// `p` (a console wave64 compute program on a host of 32-lane waves) with the per-lane
@@ -1093,6 +1160,14 @@ fn widen(
 /// [`widen`], with the branches of `initial_wide` wide from the first round on. `first`: the
 /// caller's structure, IO and resources of `p` (`structure(p)`, no branch wide), taken for the
 /// first round when it has none wide rather than made again.
+///
+/// Each round is a structure pass and a lowering of the whole program, and a branch on a lane
+/// mask inside one taken wave-wide often turns per-lane only once that one is wide (the lanes
+/// outside its mask run there now): the rounds would widen the branches around a need one
+/// ring at a time. So the first stuck round also widens those inner branches
+/// ([`inner_lane_branches`]), as a guess: kept if the round it makes translates, else (stuck,
+/// refused by the lowering or by the structure, IO or resource passes before it) dropped, and
+/// that round made again without them, as without the guess.
 fn widen_with(
     c: &Container,
     native: &NativeProgram,
@@ -1120,19 +1195,48 @@ fn widen_with(
     };
     // (a first round with no branch wide is `structure(p)`: the caller's, when it has it)
     let mut first = first.filter(|_| !per_lane_resources && wide.is_empty());
+    // (the inner branches guessed on the first stuck round, on trial in the next one)
+    let mut may_guess = guess_allowed();
+    let mut guessed: Vec<usize> = Vec::new();
+    #[cfg(test)]
+    WIDEN_ROUNDS.set(0);
     loop {
+        #[cfg(test)]
+        WIDEN_ROUNDS.set(WIDEN_ROUNDS.get() + 1);
         let (made_st, made_io, tracked);
         let (st, io, res) = match first.take() {
             Some(f) => f,
             None => {
-                made_st = structure::structure_wide(p, &wide)?;
-                made_io = io::raise(p, native)?;
-                let res = match &per_lane {
-                    Some(res) => res,
-                    None => {
-                        tracked = resource::track(p, &native.layout, native.stage, Some(&made_st))?;
-                        &tracked
+                let made = structure::structure_wide(p, &wide).and_then(|st| {
+                    let raised = io::raise(p, native)?;
+                    let tracked = match per_lane {
+                        Some(_) => None,
+                        None => Some(resource::track(p, &native.layout, native.stage, Some(&st))?),
+                    };
+                    Ok((st, raised, tracked))
+                });
+                #[cfg(test)]
+                let made = if REFUSE_TRIAL.get() && !guessed.is_empty() {
+                    Err(ShaderError::Isa {
+                        offset: 0,
+                        reason: "a guess refused, for tests",
+                    })
+                } else {
+                    made
+                };
+                (made_st, made_io, tracked) = match made {
+                    Ok(made) => made,
+                    Err(_) if !guessed.is_empty() => {
+                        // (the passes refused the round with the guess: again without it)
+                        let trial = std::mem::take(&mut guessed);
+                        wide.retain(|b| !trial.contains(b));
+                        continue;
                     }
+                    Err(e) => return Err(e),
+                };
+                let res = match (&per_lane, &tracked) {
+                    (Some(res), _) | (None, Some(res)) => res,
+                    (None, None) => unreachable!("tracked when there is no per-lane form"),
                 };
                 (&made_st, &made_io, res)
             }
@@ -1145,6 +1249,14 @@ fn widen_with(
         let stuck = matches!(&r, Err(ShaderError::Unsupported { what, .. })
                 if lower::needs_every_lane(what) || *what == lower::LANE_MASK && !needs.is_empty())
             || matches!(&r, Ok((_, Some(64)))) && !needs.is_empty();
+        if !guessed.is_empty() {
+            let trial = std::mem::take(&mut guessed);
+            if stuck || r.is_err() {
+                // (the guess did not make it translate: this round again without it)
+                wide.retain(|b| !trial.contains(b));
+                continue;
+            }
+        }
         if !stuck {
             // The console-wave form ([`lower::with_made`]) gives every thread the console
             // wave's scalars only if none written where some lanes run is read where the
@@ -1163,9 +1275,10 @@ fn widen_with(
             WIDENED.set(wide.len());
             return r;
         }
-        let more: Vec<usize> = lower::branches_around_of(p, st, res, &needs)
-            .unwrap_or_default()
-            .into_iter()
+        let around = lower::branches_around_of(p, st, res, &needs).unwrap_or_default();
+        let more: Vec<usize> = around
+            .iter()
+            .copied()
             .filter(|b| !wide.contains(b))
             .collect();
         if more.is_empty() {
@@ -1173,8 +1286,114 @@ fn widen_with(
             WIDENED.set(wide.len());
             return r;
         }
+        if std::mem::take(&mut may_guess) {
+            guessed = inner_lane_branches(p, st, &around, &needs);
+            guessed.retain(|b| !wide.contains(b));
+        }
         wide.extend(more);
+        wide.extend(guessed.iter().copied());
     }
+}
+
+/// Whether [`widen_with`] guesses the inner branches: always, but in tests that ask it not to
+/// ([`NO_GUESS`]).
+fn guess_allowed() -> bool {
+    #[cfg(test)]
+    if NO_GUESS.get() {
+        return false;
+    }
+    true
+}
+
+/// The branches on a lane mask (`s_cbranch_execz`, `execnz`, `vccz`, `vccnz`) inside the
+/// region of a branch of `around` (per-lane branches of `st` about to be taken wave-wide,
+/// [`lower::lane_regions`]) whose own region in `p`'s control flow (the blocks reached from
+/// the branch before its immediate post-dominator) holds a block of `needs`: those that
+/// [`widen_with`]'s later rounds may find per-lane, one ring at a time.
+fn inner_lane_branches(
+    p: &ir::Program,
+    st: &structure::Structured,
+    around: &[usize],
+    needs: &[usize],
+) -> Vec<usize> {
+    let regions = lower::lane_regions(st).unwrap_or_default();
+    let inside = |d: usize| {
+        regions
+            .iter()
+            .any(|(a, r)| around.contains(a) && r.get(d).copied().unwrap_or(false))
+    };
+    let lane_mask = |d: usize| {
+        matches!(p.blocks[d].exit, ir::Exit::Branch { .. })
+            && matches!(
+                p.blocks[d].insts.last().map(|i| i.name()),
+                Some("s_cbranch_execz" | "s_cbranch_execnz" | "s_cbranch_vccz" | "s_cbranch_vccnz")
+            )
+    };
+    let candidates: Vec<usize> = (0..p.blocks.len())
+        .filter(|&d| !around.contains(&d) && lane_mask(d) && inside(d))
+        .collect();
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+    // post-dominator sets (bit `x` of row `b`: `x` post-dominates `b`), the exits' their own
+    let n = p.blocks.len();
+    let words = n.div_ceil(64);
+    let mut pdom = vec![u64::MAX; n * words];
+    for b in 0..n {
+        if p.blocks[b].exit.successors().is_empty() {
+            let row = &mut pdom[b * words..(b + 1) * words];
+            row.fill(0);
+            row[b / 64] |= 1 << (b % 64);
+        }
+    }
+    let mut row = vec![0u64; words];
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for b in (0..n).rev() {
+            let succ = p.blocks[b].exit.successors();
+            if succ.is_empty() {
+                continue;
+            }
+            row.fill(u64::MAX);
+            for &s in succ.iter() {
+                for (w, x) in row.iter_mut().enumerate() {
+                    *x &= pdom[s * words + w];
+                }
+            }
+            row[b / 64] |= 1 << (b % 64);
+            if row[..] != pdom[b * words..(b + 1) * words] {
+                pdom[b * words..(b + 1) * words].copy_from_slice(&row);
+                changed = true;
+            }
+        }
+    }
+    let post = |b: usize, x: usize| pdom[b * words + x / 64] >> (x % 64) & 1 == 1;
+    candidates
+        .into_iter()
+        .filter(|&d| {
+            // the immediate post-dominator: the strict one every other strict one post-dominates
+            // (none for a block with no path to an exit, which keeps the full set: its walk is
+            // bounded by `seen` alone and can only guess more, which the trial round covers)
+            let strict: Vec<usize> = (0..n).filter(|&x| x != d && post(d, x)).collect();
+            let ipdom = strict
+                .iter()
+                .copied()
+                .find(|&x| strict.iter().all(|&y| y == x || post(x, y)));
+            let mut seen = vec![false; n];
+            let mut stack: Vec<usize> = p.blocks[d].exit.successors().iter().copied().collect();
+            while let Some(b) = stack.pop() {
+                if Some(b) == ipdom || b == d || std::mem::replace(&mut seen[b], true) {
+                    continue;
+                }
+                if needs.contains(&b) {
+                    return true;
+                }
+                stack.extend(p.blocks[b].exit.successors().iter().copied());
+            }
+            false
+        })
+        .collect()
 }
 
 /// The bits of a corner's vertex index in a mesh primitive export. The hardware's export
@@ -1486,10 +1705,37 @@ fn signature(part: &[u8]) -> Result<Vec<container::SigElement>, ShaderError> {
 
 #[cfg(test)]
 mod no_live_quads_tests {
-    use super::{NoLiveQuads, parse_no_live_quads, read_no_live_quads};
+    use super::{NoLiveQuads, parse_no_live_quads, read_kills_go_on, read_no_live_quads};
 
     const A: u64 = 0xc10e_7d95_d826_6d2a;
     const B: u64 = 0x43fc_2af1_f709_20f1;
+
+    /// `LARP_KILLS_GO_ON` has no default by host: unset, off or not readable, it takes no
+    /// program and is in no key, on an AMD host too, so a run without it is translated as
+    /// before the switch. `all` and a list take what the same words take for
+    /// `LARP_NO_LIVE_QUADS`, on any host.
+    #[test]
+    fn kills_go_on_takes_no_program_unless_it_is_asked_for() {
+        for none in [None, Some(""), Some("  "), Some("0"), Some("off"), Some("junk"), Some("c10e7d95")] {
+            let asked = read_kills_go_on(none);
+            assert_eq!(asked, NoLiveQuads::None, "{none:?}");
+            for amd in [false, true] {
+                assert!(!asked.takes(amd, A) && !asked.takes(amd, B), "{none:?} amd={amd}");
+                assert_eq!(asked.key(amd), None, "{none:?} amd={amd}");
+            }
+        }
+        for all in ["1", "all", " ALL ", "all,c10e7d95d8266d2a"] {
+            let asked = read_kills_go_on(Some(all));
+            assert_eq!(asked, NoLiveQuads::All, "{all:?}");
+            assert!(asked.takes(false, A) && asked.takes(true, B), "{all:?}");
+            assert_eq!(asked.key(false).as_deref(), Some("all"), "{all:?}");
+        }
+        let asked = read_kills_go_on(Some("0xC10E7D95D8266D2A"));
+        assert_eq!(asked, NoLiveQuads::Named(vec![A]));
+        for amd in [false, true] {
+            assert!(asked.takes(amd, A) && !asked.takes(amd, B));
+        }
+    }
 
     #[test]
     fn unset_takes_every_program_on_an_amd_host_and_none_on_another() {

@@ -395,8 +395,9 @@ pub(crate) struct Stage {
     pub(crate) heap_structures: bool,
     /// The stage runs its program's quad mask variant (`Shader::quad_translated`).
     pub(crate) quad: bool,
-    /// What a bind reads of the stage's program ([`Plan`]).
-    pub(crate) plan: Plan,
+    /// What a bind reads of the stage's program ([`Plan`]), shared across all
+    /// pipelines using the same translated shader.
+    pub(crate) plan: Arc<Plan>,
 }
 
 /// What a bind of a stage reads of its program alone, laid out once when
@@ -452,7 +453,7 @@ pub(crate) struct TablePlan {
 }
 
 impl Plan {
-    fn of(t: &Translated) -> Plan {
+    pub(super) fn of(t: &Translated) -> Plan {
         use larp_shader::RootType;
         use larp_shader::emit::{SLOT_MEMORY, SLOT_TABLES, USER_VIEW_BIAS, sites};
         let host = &t.host;
@@ -696,6 +697,7 @@ impl HostPipeline {
             translation(s, quad)?;
         }
         let host = host()?;
+        let promote_aniso_16 = crate::sampler::aniso_16_active();
 
         // The root signature the translated shaders' bindings define.
         let mut params: Vec<D3D12_ROOT_PARAMETER1> = Vec::new();
@@ -719,7 +721,7 @@ impl HostPipeline {
                     && u64::from_str_radix(&shader.hash, 16).is_ok_and(larp_shader::emit::sites::listed),
                 heap_structures: crate::shader_replace::heap_structures(&shader.hash),
                 quad,
-                plan: Plan::of(translated),
+                plan: translated.plan(),
             };
             let dwords = t.user_data_dwords();
             if dwords > 0 {
@@ -813,8 +815,13 @@ impl HostPipeline {
                     });
                 }
             }
-            places.extend(super::samplers::places(&host.device, &t.static_samplers));
-            for (n, s) in t.static_samplers.iter().enumerate() {
+            let promoted: Vec<larp_shader::emit::StaticSampler> = t
+                .static_samplers
+                .iter()
+                .map(|s| crate::sampler::promote_static_sampler(s, promote_aniso_16))
+                .collect();
+            places.extend(super::samplers::places(&host.device, &promoted));
+            for (n, s) in promoted.iter().enumerate() {
                 samplers.push(D3D12_STATIC_SAMPLER_DESC {
                     Filter: D3D12_FILTER(s.filter as i32),
                     AddressU: D3D12_TEXTURE_ADDRESS_MODE(s.address[0] as i32),
@@ -833,15 +840,24 @@ impl HostPipeline {
             }
             bound.push(stage);
         }
-        let (root, mut root_blob) = match root_signature(&host.device, &params, &samplers, compute.is_some()) {
-            Ok(root) => root,
+        let mut root_blob = match serialize_root_signature(&params, &samplers, compute.is_some()) {
+            Ok(blob) => blob,
             Err(e) => {
                 tracing::warn!(error = %e, ?shaders, "host root signature: refused");
                 return None;
             }
         };
-        // Only names the cached blobs from here on.
+        let root_len = root_blob.len();
+        // Appended static-sampler places only name the cached blobs; D3D12 root
+        // signature creation reads only `&root_blob[..root_len]`.
         root_blob.extend(places);
+        let make_root = || match cached_root(&host.device, &root_blob[..root_len]) {
+            Ok(root) => Some(root),
+            Err(e) => {
+                tracing::warn!(error = %e, ?shaders, "host root signature: refused");
+                None
+            }
+        };
         let code = |i: usize| {
             stages.get(i).and_then(|&(s, _, quad)| translation(s, quad)).map_or(
                 D3D12_SHADER_BYTECODE::default(),
@@ -855,6 +871,7 @@ impl HostPipeline {
         // (a stage's DXIL runs to hundreds of kilobytes).
         let dxil = |i: usize| code_slice(stages.get(i).and_then(|&(s, _, quad)| translation(s, quad)));
         if compute.is_some() {
+            let root = make_root()?;
             let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
                 // SAFETY: a borrowed pointer the description never releases.
                 pRootSignature: unsafe { std::mem::transmute_copy(&root) },
@@ -927,6 +944,12 @@ impl HostPipeline {
         if mesh.is_some() {
             // "triangles": the stream names its topology (`mesh_pipeline`).
             let name = super::blobs::name("mesh triangles", &root_blob, &[dxil(0), dxil(1)], &state);
+            // Its blob is on disk: skip before looking up or creating a D3D12
+            // root signature (`super::blobs::unless_on_disk`).
+            if super::blobs::skip_if_on_disk(&name) {
+                return None;
+            }
+            let root = make_root()?;
             // Before the host compiles it: a crash in the driver's compiler
             // leaves this line without the "made" line after it.
             tracing::trace!(?shaders, "host pipeline: creating");
@@ -973,6 +996,27 @@ impl HostPipeline {
                 Err(e) => tracing::warn!(error = %e, ?shaders, "rectangle geometry stage: not made, the draws fall back"),
             }
         }
+        // A pipeline with the geometry stage has a name of its own on
+        // disk; the others keep theirs.
+        let name = |gs: Option<&Vec<u8>>| match gs {
+            Some(gs) => super::blobs::name("graphics rectangles", &root_blob, &[dxil(0), dxil(1), &gs[..]], &state),
+            None => super::blobs::name("graphics", &root_blob, &[dxil(0), dxil(1)], &state),
+        };
+        let primary_name = name(rect_gs.as_ref());
+        let fallback_name = rect_gs.as_ref().map(|_| name(None));
+        // Skip before looking up or creating a D3D12 root signature and
+        // graphics PSO description only when every variant this pipeline can
+        // need is on disk (for rectangle pipelines, both the GS variant and
+        // its non-GS fallback; mixed states fall through to
+        // `with_rect_fallback` and per-variant checks in `blobs::pipeline`).
+        let early_skip = match fallback_name.as_deref() {
+            Some(fallback) => super::blobs::skip_if_all_on_disk(&[&primary_name, fallback]),
+            None => super::blobs::skip_if_on_disk(&primary_name),
+        };
+        if early_skip {
+            return None;
+        }
+        let root = make_root()?;
         let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
             // SAFETY: a borrowed pointer the description never releases.
             pRootSignature: unsafe { std::mem::transmute_copy(&root) },
@@ -1005,12 +1049,6 @@ impl HostPipeline {
             SampleDesc: g.samples,
             ..Default::default()
         };
-        // A pipeline with the geometry stage has a name of its own on
-        // disk; the others keep theirs.
-        let name = |gs: Option<&Vec<u8>>| match gs {
-            Some(gs) => super::blobs::name("graphics rectangles", &root_blob, &[dxil(0), dxil(1), &gs[..]], &state),
-            None => super::blobs::name("graphics", &root_blob, &[dxil(0), dxil(1)], &state),
-        };
         let make = |desc: &D3D12_GRAPHICS_PIPELINE_STATE_DESC, name: &str| {
             if depth_bounds {
                 return graphics_depth_bounds_pipeline(&host.device, &root, desc, g.depth1(), name);
@@ -1034,7 +1072,11 @@ impl HostPipeline {
                 if !with_gs {
                     desc.GS = D3D12_SHADER_BYTECODE::default();
                 }
-                make(&desc, &name(rect_gs.as_ref().filter(|_| with_gs)))
+                if with_gs == rect_gs.is_some() {
+                    make(&desc, &primary_name)
+                } else {
+                    make(&desc, fallback_name.as_deref().unwrap_or(&primary_name))
+                }
             },
             super::blobs::passed_over,
             || {
@@ -1354,12 +1396,11 @@ fn code_slice(t: Option<&Translated>) -> &[u8] {
     t.map_or(&[], |t| &t.host.dxil[..])
 }
 
-fn root_signature(
-    device: &ID3D12Device,
+fn serialize_root_signature(
     params: &[D3D12_ROOT_PARAMETER1],
     samplers: &[D3D12_STATIC_SAMPLER_DESC],
     compute: bool,
-) -> windows::core::Result<(ID3D12RootSignature, Vec<u8>)> {
+) -> windows::core::Result<Vec<u8>> {
     let input = if compute {
         D3D12_ROOT_SIGNATURE_FLAG_NONE
     } else {
@@ -1397,7 +1438,7 @@ fn root_signature(
         let blob = blob.ok_or_else(windows::core::Error::empty)?;
         let bytes =
             std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
-        Ok((cached_root(device, bytes)?, bytes.to_vec()))
+        Ok(bytes.to_vec())
     }
 }
 

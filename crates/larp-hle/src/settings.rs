@@ -33,7 +33,7 @@ use larp_game::settings::{BLOCK_SIZE, Kind, SETTINGS, Setting, Target, When, siz
 
 pub use menu::{
     BACK, CONFIRM, DOWN, FIRST_PERSON, LEFT, NEXT_PAGE, PREV_PAGE, RESET, RESET_ALL, RIGHT, TOGGLE, UP, from_pad,
-    input_with_state, is_open,
+    input_with_state, is_open, on_mouse_click, on_mouse_right_click, on_mouse_wheel,
 };
 #[cfg(test)]
 pub(crate) use menu::{SWALLOW_MAX, Swallow};
@@ -163,7 +163,11 @@ static QUEUED: AtomicBool = AtomicBool::new(false);
 /// made while the title runs takes effect at once, and [`asking`] runs
 /// every frame (the LOD scale's hold rides on it).
 static LIVE: AtomicBool = AtomicBool::new(false);
-/// The world LOD scale the `lod_scale` option asked for, as f32 bits (`0` =
+/// The key of the option the LOD scale's hold follows: `lod_scale` until
+/// #2309 renamed it (`larp_game::settings` `RENAMED_KEYS`); the old name
+/// matched no option after that, so the hold never ran.
+const LOD_KEY: &str = "object_detail_distance";
+/// The world LOD scale the `object_detail_distance` option asked for, as f32 bits (`0` =
 /// nothing asked): the title's LOD start-up stores 1.0 over it and a
 /// subsystem init 0.0, and its per-frame consumer divides by it, so
 /// [`lod_scale_once`] puts the asked value back.
@@ -309,17 +313,62 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         }
         // The levels down, 0 to 2 (0 or 1 for a switch), or one of the
         // option's own values.
-        Target::TextureDetail | Target::FirstPerson => match text.trim() {
+        Target::TextureDetail | Target::FirstPerson | Target::Vignette => match text.trim() {
             "0" => Some(0.0),
             "1" => Some(1.0),
             "2" if s.target == Target::TextureDetail => Some(2.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
+        Target::FirstPersonFov => {
+            let trimmed = text.trim();
+            if trimmed.eq_ignore_ascii_case("title")
+                || trimmed.eq_ignore_ascii_case("default")
+                || trimmed.eq_ignore_ascii_case("off")
+                || trimmed == "0"
+            {
+                Some(0.0)
+            } else {
+                trimmed
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|v| v.is_finite() && (70.0..=120.0).contains(v))
+            }
+        }
+        Target::FirstPersonVehicleFov => {
+            let trimmed = text.trim();
+            if trimmed.eq_ignore_ascii_case("default")
+                || trimmed.eq_ignore_ascii_case("same")
+                || trimmed.eq_ignore_ascii_case("follow")
+            {
+                Some(-1.0)
+            } else if trimmed.eq_ignore_ascii_case("title")
+                || trimmed.eq_ignore_ascii_case("off")
+                || trimmed == "0"
+            {
+                Some(0.0)
+            } else {
+                trimmed
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|v| v.is_finite() && (70.0..=120.0).contains(v))
+            }
+        }
         Target::NvapiCvv => match text.trim().to_ascii_lowercase().as_str() {
             "0" | "off" | "false" | "no" => Some(0.0),
             "1" | "on" | "true" | "yes" => Some(1.0),
             _ => None,
         },
+        Target::HdrOutput => match text.trim().to_ascii_lowercase().as_str() {
+            "0" | "off" | "false" | "no" => Some(0.0),
+            "1" | "on" | "true" | "yes" => Some(1.0),
+            _ => None,
+        },
+        Target::HdrPaperWhite => text
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|v| (80.0..=1000.0).contains(v))
+            .or_else(|| s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value)),
         Target::Language => {
             let trimmed = text.trim();
             if trimmed.eq_ignore_ascii_case("auto") || trimmed.eq_ignore_ascii_case("system") {
@@ -363,7 +412,25 @@ fn ours(target: Target, value: Option<f64>) {
         Target::FrameGenerator => larp_gpu::dlssfg::ask_generator(value.map(|v| v as u32)),
         Target::TextureDetail => larp_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
         Target::NvapiCvv => larp_gpu::nvapi::ask(value.is_some_and(|v| v >= 0.5)),
+        Target::HdrOutput => {
+            if let Some(v) = value {
+                larp_gpu::hdr::ask_hdr(v >= 0.5);
+            }
+        }
+        Target::HdrPaperWhite => {
+            if let Some(v) = value {
+                larp_gpu::hdr::ask_paper_white(v as f32);
+            }
+        }
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
+        Target::FirstPersonFov => crate::firstperson::set_fov(value.filter(|v| *v >= 70.0).map(|v| v as f32)),
+        Target::FirstPersonVehicleFov => crate::firstperson::set_vehicle_fov(match value {
+            None => crate::firstperson::VehicleFov::Follow,
+            Some(v) if v < 0.0 => crate::firstperson::VehicleFov::Follow,
+            Some(v) if v < 70.0 => crate::firstperson::VehicleFov::Title,
+            Some(v) => crate::firstperson::VehicleFov::Fixed(v as f32),
+        }),
+        Target::Vignette => crate::screenfx::set(value == Some(0.0)),
         Target::Language => {
             const LANG_TAGS: [&str; 11] =
                 ["en", "de", "fr", "pl", "tr", "zh-CN", "zh-TW", "es", "pt-BR", "ru", "it"];
@@ -418,7 +485,22 @@ fn ours_status(target: Target) -> String {
         Target::FrameGenerator => larp_gpu::dlssfg::status(),
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
         Target::NvapiCvv => larp_gpu::nvapi::status(),
-        Target::Language | Target::FirstPerson | Target::Field { .. } | Target::OutputSize { .. } => String::new(),
+        Target::HdrOutput => match larp_gpu::hdr::hdr_asked() {
+            Some(true) => "HDR10: on at the next start".to_owned(),
+            Some(false) => "HDR10: off".to_owned(),
+            None => String::new(),
+        },
+        Target::HdrPaperWhite => match larp_gpu::hdr::paper_white_asked() {
+            Some(nits) => format!("paper white: {nits:.0} nits"),
+            None => String::new(),
+        },
+        Target::Language
+        | Target::FirstPerson
+        | Target::FirstPersonFov
+        | Target::FirstPersonVehicleFov
+        | Target::Vignette
+        | Target::Field { .. }
+        | Target::OutputSize { .. } => String::new(),
     }
 }
 
@@ -491,6 +573,19 @@ fn layer_value_in(text: &str, key: &str) -> Option<String> {
         }
     }
     value
+}
+
+#[cfg(test)]
+mod lod_key_tests {
+    use super::{LOD_KEY, SETTINGS};
+
+    #[test]
+    fn the_lod_hold_follows_an_option_that_exists() {
+        // The hold reads the option of this key at every apply; a key no
+        // option has (as `lod_scale` after its rename) leaves it idle.
+        let def = SETTINGS.iter().find(|d| d.key == LOD_KEY);
+        assert!(def.is_some(), "no option has the LOD hold's key {LOD_KEY:?}");
+    }
 }
 
 #[cfg(test)]
@@ -576,11 +671,29 @@ pub fn console_from_command_line(given: bool) {
     CONSOLE_FROM_COMMAND_LINE.store(given, Ordering::Relaxed);
 }
 
+#[cfg(test)]
+thread_local! {
+    static SAVE_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn reset_save_count() {
+    SAVE_COUNT.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+fn save_count() -> usize {
+    SAVE_COUNT.with(std::cell::Cell::get)
+}
+
 /// Writes the file's text, through a new file put in its place.
 fn save(path: &Path, text: &str) -> std::io::Result<()> {
     let new = path.with_extension("ini.new");
     std::fs::write(&new, text)?;
-    std::fs::rename(&new, path)
+    std::fs::rename(&new, path)?;
+    #[cfg(test)]
+    SAVE_COUNT.with(|c| c.set(c.get() + 1));
+    Ok(())
 }
 
 /// Reads the settings file at `path`, writing it with its defaults first
@@ -789,7 +902,7 @@ pub fn lod_scale_at(at: usize) {
     LOD_SCALE_AT.store(at, Ordering::Relaxed);
 }
 
-/// The value the `lod_scale` option asks this run for, `None` for the
+/// The value the `object_detail_distance` option asks this run for, `None` for the
 /// title's own: as much of it as the hold needs (`0` = nothing asked).
 fn lod_want(want: Option<f64>) {
     LOD_WANT.store(want.map_or(0, |v| (v as f32).to_bits()), Ordering::Relaxed);
@@ -825,7 +938,7 @@ fn lod_say(said: &AtomicU8) -> bool {
     true
 }
 
-/// One hold of the title's world LOD scale: what the `lod_scale` option
+/// One hold of the title's world LOD scale: what the `object_detail_distance` option
 /// asked for is put back whenever the title has replaced it (its LOD
 /// start-up stores 1.0 at +0x1df504d, a subsystem init 0.0 at +0x5c7c855,
 /// and the per-frame consumer divides by it, so 0.0 is worse than 1.0).
@@ -991,7 +1104,12 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::FrameGenerator
             | Target::TextureDetail
             | Target::NvapiCvv
+            | Target::HdrOutput
+            | Target::HdrPaperWhite
             | Target::FirstPerson
+            | Target::FirstPersonFov
+            | Target::FirstPersonVehicleFov
+            | Target::Vignette
             | Target::Language => None,
         }
     }
@@ -1038,7 +1156,12 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::FrameGenerator
             | Target::TextureDetail
             | Target::NvapiCvv
+            | Target::HdrOutput
+            | Target::HdrPaperWhite
             | Target::FirstPerson
+            | Target::FirstPersonFov
+            | Target::FirstPersonVehicleFov
+            | Target::Vignette
             | Target::Language => {}
         }
     }
@@ -1058,7 +1181,7 @@ pub unsafe fn applying(block: *mut u8) {
     s.applied = true;
     let mut ours = Vec::new();
     for o in &mut s.opts {
-        if o.def.key == "lod_scale" {
+        if o.def.key == LOD_KEY {
             lod_want(o.written());
         }
         // SAFETY: the caller's block.

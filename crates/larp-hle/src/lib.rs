@@ -31,6 +31,7 @@ macro_rules! assert_layout {
 pub mod firstperson;
 mod host;
 pub mod mousehook;
+pub mod screenfx;
 pub mod modules;
 pub mod inputnames;
 mod registry;
@@ -50,6 +51,7 @@ pub use larp_gpu::dlss;
 pub use larp_gpu::dlssfg;
 pub use larp_gpu::mfg;
 pub use larp_gpu::ffx;
+pub use larp_gpu::list::thin_drain;
 pub use larp_gpu::fsr;
 pub use larp_gpu::sharpen;
 pub use larp_gpu::slfg;

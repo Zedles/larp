@@ -158,6 +158,12 @@ fn install_console_ctrl_handler() {
         // CTRL_C_EVENT (0), CTRL_BREAK_EVENT (1), CTRL_CLOSE_EVENT (2).
         if ctrl_type <= 2 {
             shutdown();
+            // Compiled host pipelines kept for the next run: the default
+            // handler ends the process, and a console's close leaves it
+            // about 5 s, so the lists are written, then the queued blobs
+            // get half a second (a save another path has running is
+            // waited for that long and 3 s more).
+            larp_gpu::pipeline::save_pipeline_cache_within(std::time::Duration::from_millis(500));
         }
         0 // FALSE: continue to default handler after pads are released.
     }
@@ -251,6 +257,58 @@ impl PadState {
     }
 }
 
+/// The kind of device the player used last, for prompts that follow it
+/// (`LARP_PROMPTS=auto`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LastInput {
+    /// A key, a mouse button or a mouse movement.
+    KeyboardMouse,
+    /// A host pad read through XInput or SDL, which do not say what it is.
+    Pad,
+    /// A DualSense or DualShock 4 read over native HID.
+    PlayStationPad,
+}
+
+/// [`LastInput`] as a number; 0 until anything is used.
+static LAST_INPUT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+impl LastInput {
+    const fn code(self) -> u8 {
+        match self {
+            Self::KeyboardMouse => 1,
+            Self::Pad => 2,
+            Self::PlayStationPad => 3,
+        }
+    }
+
+    const fn from_code(code: u8) -> Option<Self> {
+        match code {
+            1 => Some(Self::KeyboardMouse),
+            2 => Some(Self::Pad),
+            3 => Some(Self::PlayStationPad),
+            _ => None,
+        }
+    }
+}
+
+fn note_input(input: LastInput) {
+    LAST_INPUT.store(input.code(), Ordering::Relaxed);
+}
+
+/// The kind of device the player used last; `None` until any is used.
+pub fn last_input() -> Option<LastInput> {
+    LastInput::from_code(LAST_INPUT.load(Ordering::Relaxed))
+}
+
+#[cfg(test)]
+#[test]
+fn each_last_device_kind_reads_back_and_nothing_used_reads_as_none() {
+    for input in [LastInput::Pad, LastInput::KeyboardMouse, LastInput::PlayStationPad] {
+        assert_eq!(LastInput::from_code(input.code()), Some(input));
+    }
+    assert_eq!(LastInput::from_code(0), None);
+}
+
 /// A pad of the host's (not the script, not the keyboard) has pressed
 /// something since the start.
 static HOST_PAD_USED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -284,6 +342,51 @@ fn maps_keys() -> bool {
     ACTIVITY.maps_keys(mouse::controls_mode(), HOST_PAD_USED.load(Ordering::Relaxed), now())
 }
 
+/// Whether keyboard/mouse mapping is currently active (always `true` in `Mnk`,
+/// paused for 300 ms after gamepad activity above the 0.25 deadzone in `Auto`,
+/// and restricted to the pre-first-press keyboard stand-in in `Pad`).
+pub(crate) fn maps_keys_active() -> bool {
+    maps_keys()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HostPadSource {
+    XInput,
+    PlayStationHid,
+}
+
+impl HostPadSource {
+    fn label(self) -> &'static str {
+        match self {
+            Self::XInput => "a host pad",
+            Self::PlayStationHid => "a PlayStation host pad",
+        }
+    }
+}
+
+fn record_host_pad_activity(
+    activity: &PadActivity,
+    ever_used: &std::sync::atomic::AtomicBool,
+    slot: usize,
+    source: HostPadSource,
+    pad: &PadState,
+    at: u64,
+) -> bool {
+    activity.observe(slot, pad, at);
+    if pad.pressed()
+        && !ever_used.load(Ordering::Relaxed)
+        && !ever_used.swap(true, Ordering::Relaxed)
+    {
+        tracing::debug!(slot, "input: first activity on {}", source.label());
+        return true;
+    }
+    false
+}
+
+fn observe_host_pad(slot: usize, source: HostPadSource, pad: &PadState) {
+    record_host_pad_activity(&ACTIVITY, &HOST_PAD_USED, slot, source, pad, now());
+}
+
 #[cfg(test)]
 #[test]
 fn idle_or_disconnected_pads_hand_mapped_input_back_without_stealing_it_from_another_pad() {
@@ -305,6 +408,31 @@ fn idle_or_disconnected_pads_hand_mapped_input_back_without_stealing_it_from_ano
     activity.gone(1);
     assert!(activity.maps_keys(Auto, true, 610_001));
     assert!(!activity.maps_keys(Pad, true, 610_001));
+}
+
+#[cfg(test)]
+#[test]
+fn host_pad_first_press_disables_pad_mode_keyboard_standin_for_xinput_and_ps_hid() {
+    use mouse::ControlsMode::{Auto, Mnk, Pad};
+    for source in [HostPadSource::XInput, HostPadSource::PlayStationHid] {
+        let activity = PadActivity::new();
+        let ever_used = std::sync::atomic::AtomicBool::new(false);
+        let idle = PadState { left_x: 0.1, ..Default::default() };
+        let pressed = PadState { buttons: A, ..Default::default() };
+
+        assert!(!record_host_pad_activity(&activity, &ever_used, 0, source, &idle, 10));
+        assert!(!ever_used.load(Ordering::Relaxed));
+        assert!(activity.maps_keys(Pad, ever_used.load(Ordering::Relaxed), 10));
+
+        assert!(record_host_pad_activity(&activity, &ever_used, 0, source, &pressed, 100));
+        assert!(ever_used.load(Ordering::Relaxed));
+        assert!(!activity.maps_keys(Pad, ever_used.load(Ordering::Relaxed), 101));
+        assert!(!activity.maps_keys(Pad, ever_used.load(Ordering::Relaxed), 500_000));
+        assert!(!activity.maps_keys(Auto, ever_used.load(Ordering::Relaxed), 101));
+        assert!(activity.maps_keys(Mnk, ever_used.load(Ordering::Relaxed), 101));
+
+        assert!(!record_host_pad_activity(&activity, &ever_used, 0, source, &pressed, 200));
+    }
 }
 /// Per host slot: the times the host's state for it changed (its packet
 /// number), since the last report.
@@ -350,10 +478,9 @@ impl Packets {
             );
             self.down[slot] = down;
         }
-        ACTIVITY.observe(slot, pad, now());
-        if !HOST_PAD_USED.load(Ordering::Relaxed) && pad.pressed() {
-            HOST_PAD_USED.store(true, Ordering::Relaxed);
-            tracing::debug!(slot, "input: first activity on a host pad");
+        observe_host_pad(slot, HostPadSource::XInput, pad);
+        if pad.pressed() {
+            note_input(LastInput::Pad);
         }
     }
 
@@ -595,14 +722,26 @@ fn menu_poll_state_boundary_between_analog_drift_and_digital_close_button() {
     assert_eq!((held_past, btns_past), (menu::RIGHT, 0));
     assert!(!sw.active(held_past, btns_past, &vks_past, t1));
 
-    // Even if the stick was deflected past 0.5 at the moment of close, the
-    // swallow still clears cleanly at SWALLOW_MAX.
-    let held_past_close = PadState { buttons: B, left_x: 0.55, ..Default::default() };
-    let (h, b, v) = menu_poll_state(&[Some(held_past_close), None, None, None], &[]);
-    assert_eq!((h, b), (menu::BACK | menu::RIGHT, B));
+    // The same stick direction on both sides of closing F10 must not extend
+    // the block once the digital closer releases (#3646).
+    let held_left = PadState { left_x: -0.55, ..Default::default() };
+    let pads_left = [Some(held_left), None, None, None];
+    let (left, buttons, keys) = menu_poll_state(&pads_left, &[]);
+    assert_eq!((left, buttons), (menu::LEFT, 0));
+    let closing = PadState { buttons: B, ..held_left };
+    let (h, b, v) = menu_poll_state(&[Some(closing), None, None, None], &[]);
     let sw_deflected = menu::Swallow::start(h, b, &v, t0);
-    assert!(sw_deflected.active(held_past, btns_past, &vks_past, t1));
-    assert!(!sw_deflected.active(held_past, btns_past, &vks_past, t0 + menu::SWALLOW_MAX));
+    assert!(sw_deflected.active(h, b, &v, t1));
+    assert!(!sw_deflected.active(left, buttons, &keys, t1));
+
+    // A real D-pad or keyboard Left still blocks until it releases, even
+    // when the stick keeps producing that same menu action.
+    let dpad = menu::Swallow::start(menu::LEFT, LEFT, &[], t0);
+    assert!(dpad.active(left, LEFT, &[], t1));
+    assert!(!dpad.active(left, 0, &[], t1));
+    let arrow = menu::Swallow::start(menu::LEFT, 0, &[0x25], t0);
+    assert!(arrow.active(left, 0, &[0x25], t1));
+    assert!(!arrow.active(left, 0, &[], t1));
 
     // Controller close chord (View+Menu) with analog drift stays swallowed
     // across a slow (~1 s) hold while either chord button is held, then
@@ -1005,6 +1144,9 @@ impl State {
         if blocked {
             pads = pads.map(|p| p.map(|_| PadState::default()));
             keys.clear();
+        }
+        if !keys.is_empty() {
+            note_input(LastInput::KeyboardMouse);
         }
         let any_pad = pads.iter().any(Option::is_some);
         let mapped = !blocked && maps_keys();
@@ -1820,7 +1962,10 @@ mod host {
                 .count();
             if let Some(&(ps_id, ps_pad)) = self.ps_cache.get(empty_before) {
                 ps_slot(slot, ps_id);
-                ACTIVITY.observe(slot, &ps_pad, now());
+                observe_host_pad(slot, HostPadSource::PlayStationHid, &ps_pad);
+                if ps_pad.pressed() {
+                    note_input(LastInput::PlayStationPad);
+                }
                 return Some(ps_pad);
             }
             ps_slot(slot, u64::MAX);

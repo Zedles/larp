@@ -236,8 +236,131 @@ pub(crate) fn frame_drew(frame: u64, drawn: u64) {
     }
 }
 
-/// Whether frame `n` is saved.
+/// Where the one photo there can be at a time stands ([`PhotoSlot`]).
+#[derive(Debug, PartialEq, Eq)]
+enum PhotoState {
+    /// None asked for: a request is taken.
+    Idle,
+    /// Asked for of frame `at`, to be saved in `folder`.
+    Asked { at: u64, folder: PathBuf },
+    /// Its picture was read back and is being written ([`PhotoWriting`]).
+    Writing,
+}
+
+/// The photo asked for ([`photo`]), one at a time, from the request to the
+/// end of its write. The frame and the folder are one value under one
+/// lock, so the picture read back for a request is saved in that
+/// request's folder and no other; and a request is refused until the one
+/// before it is on disk, so there is never more than one picture's raw
+/// and encoded bytes alive.
+struct PhotoSlot(std::sync::Mutex<PhotoState>);
+
+/// Held while a photo is written; the slot takes a request again when it
+/// is dropped, however the write ended.
+struct PhotoWriting<'a>(&'a PhotoSlot);
+
+impl Drop for PhotoWriting<'_> {
+    fn drop(&mut self) {
+        *self.0.state() = PhotoState::Idle;
+    }
+}
+
+impl PhotoSlot {
+    const fn new() -> Self {
+        Self(std::sync::Mutex::new(PhotoState::Idle))
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, PhotoState> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Asks for a photo of frame `at`, saved in `folder`. `false`, and
+    /// nothing changes, while another is waited for or written.
+    fn request(&self, at: u64, folder: PathBuf) -> bool {
+        let mut state = self.state();
+        if *state != PhotoState::Idle {
+            return false;
+        }
+        *state = PhotoState::Asked { at, folder };
+        true
+    }
+
+    /// Whether frame `n` is in the time of the photo asked for: from its
+    /// frame to [`PHOTO_WAIT`] presents past it. A request older than
+    /// that is given up here.
+    ///
+    /// The wait is not for a copy to come back: the present that finds a
+    /// frame due records the read-back, runs it and saves it before it
+    /// returns (`Host::present`, [`save_read_back`]), so a slow card makes
+    /// that present late and the count does not move meanwhile. A request
+    /// is only given up after this many presents in a row could make no
+    /// read-back at all, and that is said in the log.
+    fn due(&self, n: u64) -> bool {
+        let mut state = self.state();
+        let PhotoState::Asked { at, .. } = *state else { return false };
+        if n < at {
+            return false;
+        }
+        if n - at > PHOTO_WAIT {
+            *state = PhotoState::Idle;
+            tracing::warn!("photo: not taken, no picture could be read back in {PHOTO_WAIT} presents");
+            return false;
+        }
+        true
+    }
+
+    /// Takes the photo frame `n` is due for ([`PhotoSlot::due`]): the
+    /// folder of that request, and the hold on the slot for its write.
+    /// `None` if `n` is not its frame or it was taken already.
+    fn claim(&self, n: u64) -> Option<(PathBuf, PhotoWriting<'_>)> {
+        if !self.due(n) {
+            return None;
+        }
+        let mut state = self.state();
+        // (Asked for of a frame in time still: only `due` and this end a
+        // request, and a new one is not taken before this one is ended.)
+        let PhotoState::Asked { at, .. } = *state else { return None };
+        if n < at {
+            return None;
+        }
+        let PhotoState::Asked { folder, .. } = std::mem::replace(&mut *state, PhotoState::Writing) else {
+            return None;
+        };
+        Some((folder, PhotoWriting(self)))
+    }
+}
+
+static PHOTO: PhotoSlot = PhotoSlot::new();
+/// Presents a photo waits past its frame for a picture it can save,
+/// before it is given up.
+const PHOTO_WAIT: u64 = 30;
+
+/// Takes a photo: the picture shown two presents from now (what the
+/// screen shows, larp's own panel left out) is saved whole as
+/// `<folder>/photo_<date>_<time>.png`, whether or not a capture folder is
+/// set. For the title's own photos, which larp cannot hand to the
+/// console's photo store.
+///
+/// `false`, and nothing changes, while an earlier photo is still to be
+/// saved or is being written: the caller must not tell the title this one
+/// was taken.
+#[must_use]
+pub fn photo(folder: PathBuf) -> bool {
+    PHOTO.request(crate::queue::presented() + 2, folder)
+}
+
+/// Whether frame `n` is to be a photo ([`photo`]).
+fn photo_due(n: u64) -> bool {
+    PHOTO.due(n)
+}
+
+/// Whether frame `n` is saved: a photo ([`photo`]) or for the capture folder.
 pub(crate) fn wanted(n: u64) -> bool {
+    photo_due(n) || folder_wants(n)
+}
+
+/// Whether frame `n` is saved in the capture folder.
+fn folder_wants(n: u64) -> bool {
     // Before the world, with `LARP_CAPTURE_WORLD`: every 16th frame too
     // (small pictures of menus, loading screens and title cards).
     let before_world = world_on() && n.is_multiple_of(16) && WORLD.load(std::sync::atomic::Ordering::Relaxed) == u64::MAX;
@@ -283,25 +406,134 @@ fn save_as(name: &str, width: u32, height: u32, pitch: usize, bgra: bool, rows: 
         }
     }
     let path = folder.join(format!("{name}.png"));
-    let write = move || {
-        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
-        let mut header = Vec::new();
-        header.extend(w.to_be_bytes());
-        header.extend(h.to_be_bytes());
-        header.extend([8, 2, 0, 0, 0]); // 8-bit RGB
-        chunk(&mut png, b"IHDR", &header);
-        let mut compressed = vec![0u8; zlib_rs::compress_bound(raw.len())];
-        let (idat, rc) = zlib_rs::compress_slice(&mut compressed, &raw, zlib_rs::DeflateConfig::new(3));
-        debug_assert_eq!(rc, zlib_rs::ReturnCode::Ok);
-        chunk(&mut png, b"IDAT", idat);
-        chunk(&mut png, b"IEND", &[]);
-        match std::fs::write(&path, png) {
-            Ok(()) => tracing::trace!(path = %path.display(), "capture: picture saved"),
-            Err(e) => tracing::warn!(error = %e, path = %path.display(), "capture: picture not saved"),
-        }
+    let write = move || match std::fs::write(&path, png(w, h, &raw)) {
+        Ok(()) => tracing::trace!(path = %path.display(), "capture: picture saved"),
+        Err(e) => tracing::warn!(error = %e, path = %path.display(), "capture: picture not saved"),
     };
     if let Err(e) = std::thread::Builder::new().name("capture".into()).spawn(write) {
         tracing::warn!(error = %e, "capture: picture not saved; no thread for it");
+    }
+}
+
+/// An 8-bit RGB picture of `w` by `h` as a PNG file; `raw` is its rows,
+/// each led by its filter byte (0).
+fn png(w: u32, h: u32, raw: &[u8]) -> Vec<u8> {
+    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+    let mut header = Vec::new();
+    header.extend(w.to_be_bytes());
+    header.extend(h.to_be_bytes());
+    header.extend([8, 2, 0, 0, 0]); // 8-bit RGB
+    chunk(&mut png, b"IHDR", &header);
+    let mut compressed = vec![0u8; zlib_rs::compress_bound(raw.len())];
+    let (idat, rc) = zlib_rs::compress_slice(&mut compressed, raw, zlib_rs::DeflateConfig::new(3));
+    debug_assert_eq!(rc, zlib_rs::ReturnCode::Ok);
+    chunk(&mut png, b"IDAT", idat);
+    chunk(&mut png, b"IEND", &[]);
+    png
+}
+
+/// How a texel of a picture read back holds its colour.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Texel {
+    Rgba8,
+    Bgra8,
+    /// `R10G10B10A2_UNORM`, red in the low bits.
+    Rgb10,
+}
+
+impl Texel {
+    fn of(format: DXGI_FORMAT) -> Option<Texel> {
+        match format {
+            DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB => Some(Texel::Rgba8),
+            DXGI_FORMAT_B8G8R8A8_UNORM
+            | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
+            | DXGI_FORMAT_B8G8R8X8_UNORM
+            | DXGI_FORMAT_B8G8R8X8_UNORM_SRGB => Some(Texel::Bgra8),
+            DXGI_FORMAT_R10G10B10A2_UNORM => Some(Texel::Rgb10),
+            _ => None,
+        }
+    }
+
+    /// The texel's red, green and blue, 8 bits each.
+    fn rgb(self, p: &[u8]) -> [u8; 3] {
+        match self {
+            Texel::Rgba8 => [p[0], p[1], p[2]],
+            Texel::Bgra8 => [p[2], p[1], p[0]],
+            Texel::Rgb10 => {
+                let v = u32::from_le_bytes([p[0], p[1], p[2], p[3]]);
+                [v >> 2 & 0xff, v >> 12 & 0xff, v >> 22 & 0xff].map(|c| c as u8)
+            }
+        }
+    }
+}
+
+/// The rows of a picture (`pitch` bytes apart, 4 bytes a texel) as PNG
+/// rows of 8-bit RGB, whole.
+fn photo_rows(width: u32, height: u32, pitch: usize, texel: Texel, rows: &[u8]) -> Vec<u8> {
+    let (w, h) = (width as usize, height as usize);
+    let mut raw = Vec::with_capacity((w * 3 + 1) * h);
+    for y in 0..h {
+        raw.push(0);
+        let row = &rows[y * pitch..][..w * 4];
+        for p in row.chunks_exact(4) {
+            raw.extend(texel.rgb(p));
+        }
+    }
+    raw
+}
+
+/// The local time as `<date>_<time>_<milliseconds>`.
+fn photo_stamp() -> String {
+    let mut t = windows_sys::Win32::Foundation::SYSTEMTIME::default();
+    // SAFETY: a plain query into a structure of ours.
+    unsafe { windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut t) };
+    format!(
+        "{:04}{:02}{:02}_{:02}{:02}{:02}_{:03}",
+        t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond, t.wMilliseconds
+    )
+}
+
+/// Saves the photo [`photo`] asked for from rows read back, in `folder`,
+/// the request's own: whole, in a thread of its own. `writing` is held
+/// until the file is written or given up, and only then is another photo
+/// taken.
+fn save_photo(
+    folder: PathBuf,
+    writing: PhotoWriting<'static>,
+    width: u32,
+    height: u32,
+    pitch: usize,
+    format: DXGI_FORMAT,
+    rows: &[u8],
+) {
+    let Some(texel) = Texel::of(format) else {
+        tracing::warn!(
+            format = format.0,
+            "photo: not saved, the picture is not in a colour format larp writes"
+        );
+        return;
+    };
+    if crate::hdr::hdr_active() {
+        tracing::warn!(
+            "photo: the screen is in HDR10; the photo's colours are the screen's PQ values, \
+             not tone mapped"
+        );
+    }
+    let raw = photo_rows(width, height, pitch, texel, rows);
+    let write = move || {
+        // Dropped at the end of the write, or with the closure if no
+        // thread could be started.
+        let _writing = writing;
+        let path = folder.join(format!("photo_{}.png", photo_stamp()));
+        let written = std::fs::create_dir_all(&folder)
+            .and_then(|()| std::fs::write(&path, png(width, height, &raw)));
+        match written {
+            Ok(()) => tracing::info!(path = %path.display(), width, height, "photo: saved"),
+            Err(e) => tracing::warn!(error = %e, path = %path.display(), "photo: not saved"),
+        }
+    };
+    if let Err(e) = std::thread::Builder::new().name("photo".into()).spawn(write) {
+        tracing::warn!(error = %e, "photo: not saved; no thread for it");
     }
 }
 
@@ -410,13 +642,35 @@ fn read_back_of(
     }
 }
 
-/// Saves a frame read back by [`read_back`] (8-bit color only).
+/// Saves a frame read back by [`read_back`] (8-bit color only; a photo,
+/// [`photo`], also 10-bit).
 pub(crate) fn save_read_back(
     frame: u64,
     buffer: &ID3D12Resource,
     footprint: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
 ) {
     let f = footprint.Footprint;
+    // The request and its folder are taken together, and the slot is held
+    // until the write ends: a mapping that fails lets it go at once.
+    if let Some((folder, writing)) = PHOTO.claim(frame) {
+        let mut data = std::ptr::null_mut();
+        // SAFETY: the copy finished (every submission is waited for); the
+        // mapping spans the footprint's rows.
+        unsafe {
+            if buffer.Map(0, None, Some(&mut data)).is_err() {
+                tracing::warn!("photo: not saved, the picture read back could not be mapped");
+                return;
+            }
+            let len = f.RowPitch as usize * f.Height as usize;
+            let rows = std::slice::from_raw_parts(data.cast::<u8>(), len);
+            save_photo(folder, writing, f.Width, f.Height, f.RowPitch as usize, f.Format, rows);
+            buffer.Unmap(0, None);
+        }
+        // A frame the capture folder wants as well is saved there too.
+        if !folder_wants(frame) {
+            return;
+        }
+    }
     let bgra = match f.Format {
         DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB => false,
         DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB => true,
@@ -1703,5 +1957,96 @@ mod probe_shape_tests {
             assert!(probeable(format, 1, TEXTURE2D, 1920, 1080), "format {format}");
             assert!(probeable(format, 1, TEXTURE2D, 64, 64), "format {format} at 64x64");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{PHOTO_WAIT, PhotoSlot, PhotoState, Texel, photo_rows, png};
+    use std::path::PathBuf;
+    use windows::Win32::Graphics::Dxgi::Common::*;
+
+    #[test]
+    fn a_second_photo_before_the_first_is_read_back_is_refused() {
+        let slot = PhotoSlot::new();
+        assert!(slot.request(12, PathBuf::from("a")));
+        // The first is still waited for: the second is not taken, and
+        // the first keeps its frame and its folder.
+        assert!(!slot.request(13, PathBuf::from("b")));
+        assert_eq!(*slot.state(), PhotoState::Asked { at: 12, folder: PathBuf::from("a") });
+        assert!(!slot.due(11));
+        assert!(slot.claim(11).is_none());
+        assert!(slot.due(12));
+    }
+
+    /// The interleaving of larpcity/larp#3197's review: A is read back,
+    /// and B is asked for before A's file is written. B is refused until
+    /// then, so A's picture goes to A's folder and B's to B's, and only
+    /// one picture's bytes are alive at a time.
+    #[test]
+    fn a_photo_asked_for_while_another_is_written_is_refused_and_each_keeps_its_folder() {
+        let slot = PhotoSlot::new();
+        assert!(slot.request(12, PathBuf::from("a")));
+        let (folder, writing) = slot.claim(12).expect("frame 12 is A's");
+        assert_eq!(folder, PathBuf::from("a"));
+        // A is being written: nothing is due, B is not taken, and a
+        // second read back of the same frame saves nothing.
+        assert_eq!(*slot.state(), PhotoState::Writing);
+        assert!(!slot.request(13, PathBuf::from("b")));
+        assert!(!slot.due(12));
+        assert!(slot.claim(12).is_none());
+        assert_eq!(*slot.state(), PhotoState::Writing);
+        // A's write ends (however it ended): B is taken, with its own folder.
+        drop(writing);
+        assert_eq!(*slot.state(), PhotoState::Idle);
+        assert!(slot.request(40, PathBuf::from("b")));
+        assert!(slot.claim(39).is_none());
+        let (folder, _writing) = slot.claim(40).expect("frame 40 is B's");
+        assert_eq!(folder, PathBuf::from("b"));
+    }
+
+    #[test]
+    fn a_photo_never_read_back_is_given_up_and_frees_the_slot() {
+        let slot = PhotoSlot::new();
+        assert!(slot.request(12, PathBuf::from("a")));
+        assert!(slot.due(12 + PHOTO_WAIT));
+        assert!(!slot.due(12 + PHOTO_WAIT + 1));
+        assert_eq!(*slot.state(), PhotoState::Idle);
+        assert!(slot.claim(12 + PHOTO_WAIT + 1).is_none());
+        assert!(slot.request(60, PathBuf::from("b")));
+    }
+
+    #[test]
+    fn texels_give_red_green_blue() {
+        assert_eq!(Texel::Rgba8.rgb(&[1, 2, 3, 4]), [1, 2, 3]);
+        assert_eq!(Texel::Bgra8.rgb(&[1, 2, 3, 4]), [3, 2, 1]);
+        // Red 1023, green 512, blue 4, alpha 3.
+        let v: u32 = 1023 | 512 << 10 | 4 << 20 | 3 << 30;
+        assert_eq!(Texel::Rgb10.rgb(&v.to_le_bytes()), [255, 128, 1]);
+    }
+
+    #[test]
+    fn formats_photos_take() {
+        assert_eq!(Texel::of(DXGI_FORMAT_R8G8B8A8_UNORM), Some(Texel::Rgba8));
+        assert_eq!(Texel::of(DXGI_FORMAT_B8G8R8X8_UNORM_SRGB), Some(Texel::Bgra8));
+        assert_eq!(Texel::of(DXGI_FORMAT_R10G10B10A2_UNORM), Some(Texel::Rgb10));
+        assert_eq!(Texel::of(DXGI_FORMAT_R16G16B16A16_FLOAT), None);
+    }
+
+    #[test]
+    fn photo_rows_are_whole_and_skip_the_padding() {
+        // 2 by 2, rows 12 bytes apart (4 bytes of padding each).
+        let rows = [1, 2, 3, 0, 4, 5, 6, 0, 9, 9, 9, 9, 7, 8, 9, 0, 10, 11, 12, 0, 9, 9, 9, 9];
+        let raw = photo_rows(2, 2, 12, Texel::Rgba8, &rows);
+        assert_eq!(raw, [0, 1, 2, 3, 4, 5, 6, 0, 7, 8, 9, 10, 11, 12]);
+    }
+
+    #[test]
+    fn png_has_its_header_and_size() {
+        let file = png(2, 1, &[0, 1, 2, 3, 4, 5, 6]);
+        assert_eq!(&file[..8], b"\x89PNG\r\n\x1a\n");
+        assert_eq!(&file[12..16], b"IHDR");
+        assert_eq!(file[16..24], [0, 0, 0, 2, 0, 0, 0, 1]);
+        assert_eq!(&file[file.len() - 8..file.len() - 4], b"IEND");
     }
 }

@@ -14,7 +14,7 @@
 
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use larp_game::settings::{Page, When};
 
@@ -79,6 +79,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         &[
             ("look.section.output", &["*console", "+display_mode", "resolution", "frame_rate", "sync_interval"]),
             ("look.section.image", &["gamma", "exposure"]),
+            ("look.section.effects", &["vignette"]),
             ("look.section.language", &["language"]),
             ("look.section.output", &["+stretch"]),
             ("look.section.menu", &["*style", "*see", "*text", "*export", "*import", "*restart"]),
@@ -87,10 +88,14 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
     (
         "look.tab.controls",
         &[
+            ("look.section.input", &["+controls", "+prompts"]),
             ("look.section.mouse", &["+sensitivity", "+invert_y", "+wheel_invert"]),
-            ("look.section.camera", &["first_person", "+vehicle_auto_center"]),
+            (
+                "look.section.camera",
+                &["first_person", "first_person_fov", "first_person_vehicle_fov", "+vehicle_auto_center"],
+            ),
             ("look.section.vehicle", &["*keyboard_driving"]),
-            ("look.section.pad", &["+controls", "+prompts", "+ds_triggers", "+ds_trigger_strength", "+ds_lightbar", "+ds_haptics", "+haptics_gain"]),
+            ("look.section.pad", &["+ds_triggers", "+ds_trigger_strength", "+ds_lightbar", "+ds_haptics", "+haptics_gain"]),
         ],
     ),
     (
@@ -126,26 +131,229 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
     ),
 ];
 
-/// The untested options' tabs, by their keys.
-const UNTESTED_TABS: [&str; 4] = ["look.tab.quality", "look.tab.shadows", "look.tab.textures", "look.tab.water"];
+/// The untested options' structured layout: tab, then its CPU/GPU sections and ordered keys.
+const UNTESTED_LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
+    (
+        "look.tab.quality",
+        &[
+            ("look.section.presets", &["+graphics_preset"]),
+            (
+                "look.section.cpu_world",
+                &[
+                    "object_detail_distance",
+                    "small_cull_threshold",
+                    "grass_lod",
+                    "vehicle_hd_count",
+                    "vehicle_lod_bias",
+                    "imposter_quality",
+                    "tree_quality",
+                    "tree_tessellation_enabled",
+                    "tessellation",
+                ],
+            ),
+            (
+                "look.section.cpu_physics",
+                &[
+                    "damage_models_enabled",
+                    "hair_simulation_quality",
+                    "hair_gpu_memory_budget",
+                    "fur_display_quality",
+                    "particle_quality",
+                    "decal_quality",
+                    "deepsurface_quality",
+                ],
+            ),
+            (
+                "look.section.gpu_lighting",
+                &[
+                    "global_illumination_quality",
+                    "lighting_quality",
+                    "reflection_quality",
+                    "mirror_quality",
+                    "ssro_sample_count",
+                    "subsurface_scatter_quality",
+                    "alpha_transmission",
+                    "pom_quality",
+                    "timecycle_quality",
+                    "lens_flares_screen_res_div_exponent",
+                ],
+            ),
+            (
+                "look.section.untested_engine",
+                &[
+                    "async_compute_enabled",
+                    "transfer_queues_enabled",
+                    "vrs_enabled",
+                    "map_msaa",
+                    "desired_fps",
+                    "graphics_quality_preset",
+                    "texture_quality",
+                    "sharpen_intensity",
+                ],
+            ),
+        ],
+    ),
+    (
+        "look.tab.shadows",
+        &[
+            (
+                "look.section.rt_bvh",
+                &[
+                    "bvh_quality",
+                    "rt_directional_shadows",
+                    "rt_local_shadows",
+                    "rt_lod_light_shadows",
+                    "rt_dynamic_shadows",
+                ],
+            ),
+            (
+                "look.section.raster_shadows",
+                &[
+                    "directional_shadow_quality",
+                    "local_shadow_quality",
+                    "shadow_soft_shadows",
+                    "shadow_grass_shadows",
+                    "shadow_alpha_shadow_quality",
+                    "shadow_alpha_tinted_shadows",
+                    "shadow_long_shadows",
+                    "shadow_particle_shadows",
+                    "directional_screen_space_shadow_quality",
+                    "world_height_shadow_quality",
+                ],
+            ),
+        ],
+    ),
+    (
+        "look.tab.textures",
+        &[
+            (
+                "look.section.tex_streaming",
+                &[
+                    "texture_streaming_quality",
+                    "texture_upgrades_a_frame",
+                    "texture_level_bias",
+                    "decoration_texture_shift",
+                    "people_texture_limit",
+                    "people_props_texture_limit",
+                    "vehicle_texture_limit",
+                    "weapon_texture_limit",
+                ],
+            ),
+            (
+                "look.section.tex_lod",
+                &[
+                    "texture_distance_all",
+                    "texture_distance_high_mat",
+                    "texture_distance_medium_mat",
+                    "texture_distance_low_mat",
+                    "texture_distance_buildings",
+                    "texture_distance_objects",
+                    "texture_distance_hd_models",
+                    "texture_distance_lone_hd",
+                    "texture_distance_distant",
+                    "texture_distance_far_1",
+                    "texture_distance_far_2",
+                    "texture_distance_far_3",
+                    "texture_distance_far_4",
+                ],
+            ),
+        ],
+    ),
+    (
+        "look.tab.water",
+        &[
+            (
+                "look.section.water",
+                &[
+                    "water_quality",
+                    "water_lighting_quality",
+                    "water_reflection_res_x",
+                    "water_reflection_res_y",
+                    "water_reflection_ssr",
+                    "water_simulation_quality",
+                    "water_surface_wave_sim_quality",
+                    "water_tessellation_quality",
+                ],
+            ),
+            (
+                "look.section.volumetrics",
+                &[
+                    "volumetrics_quality",
+                    "volumetrics_lighting_quality",
+                    "volumetrics_raymarch_resolution_unclamped",
+                ],
+            ),
+        ],
+    ),
+];
 
-fn untested_tab(key: &str) -> usize {
-    if key.contains("shadow") || key.starts_with("rt_") {
-        1
-    } else if key.starts_with("water") || key.starts_with("volumetrics") {
-        3
-    } else if key.starts_with("tex_")
-        || key.contains("lod")
-        || key.contains("texture")
-        || key.contains("mip")
-        || key.contains("cull")
-        || key.contains("decoration")
-        || key == "object_detail_distance"
-    {
-        2
-    } else {
-        0
+/// Position of an untested setting in [`UNTESTED_LAYOUT`] for classic-menu sorting.
+pub(super) fn untested_order(key: &str) -> usize {
+    let mut idx = 0usize;
+    for (_, sections) in UNTESTED_LAYOUT {
+        for (_, keys) in *sections {
+            for &k in *keys {
+                if !k.starts_with(['+', '*']) {
+                    if k == key {
+                        return idx;
+                    }
+                    idx += 1;
+                }
+            }
+        }
     }
+    usize::MAX
+}
+
+#[cfg(test)]
+fn untested_tab(key: &str) -> usize {
+    for (ti, (_, sections)) in UNTESTED_LAYOUT.iter().enumerate() {
+        for (_, keys) in *sections {
+            if keys.contains(&key) {
+                return ti;
+            }
+        }
+    }
+    0
+}
+
+fn star_item(k: &str) -> Option<Item> {
+    match k {
+        "*style" => Some(Item::Style),
+        "*see" => Some(Item::See),
+        "*text" => Some(Item::Text),
+        "*heap" => Some(Item::Heap),
+        "*restart" => Some(Item::Restart),
+        "*export" => Some(Item::Export),
+        "*import" => Some(Item::Import),
+        "*keyboard_driving" => Some(Item::KeyboardDriving),
+        "*console" => Some(Item::Console),
+        _ => None,
+    }
+}
+
+fn push_layout_item(
+    k: &str,
+    page: Page,
+    s: &State,
+    find: &impl Fn(&str) -> Option<usize>,
+    placed: &mut [bool],
+) -> Option<Item> {
+    if let Some(item) = star_item(k) {
+        return Some(item);
+    }
+    if let Some(key) = k.strip_prefix('+') {
+        let idx = super::extra::start(key);
+        debug_assert!(
+            idx.is_some() && larp_game::settings::SETTINGS.iter().all(|s| s.key != key),
+            "unknown or non-marker start key {k}"
+        );
+        return idx.map(Item::Start);
+    }
+    debug_assert!(!k.starts_with('*'), "unknown marker {k}");
+    let o = find(k).filter(|&o| s.opts[o].def.page == page)?;
+    placed[o] = true;
+    Some(Item::Opt(o))
 }
 
 /// The tabs with the options there are, every option in one of them.
@@ -162,41 +370,7 @@ fn tabs(s: &State) -> Vec<Tab> {
                     title,
                     items: keys
                         .iter()
-                        .filter_map(|&k| {
-                            if k == "*style" {
-                                return Some(Item::Style);
-                            }
-                            if k == "*see" {
-                                return Some(Item::See);
-                            }
-                            if k == "*text" {
-                                return Some(Item::Text);
-                            }
-                            if k == "*heap" {
-                                return Some(Item::Heap);
-                            }
-                            if k == "*restart" {
-                                return Some(Item::Restart);
-                            }
-                            if k == "*export" {
-                                return Some(Item::Export);
-                            }
-                            if k == "*import" {
-                                return Some(Item::Import);
-                            }
-                            if k == "*keyboard_driving" {
-                                return Some(Item::KeyboardDriving);
-                            }
-                            if let Some(key) = k.strip_prefix('+') {
-                                return super::extra::start(key).map(Item::Start);
-                            }
-                            if k == "*console" {
-                                return Some(Item::Console);
-                            }
-                            let o = find(k).filter(|&o| s.opts[o].def.page == Page::Picture)?;
-                            placed[o] = true;
-                            Some(Item::Opt(o))
-                        })
+                        .filter_map(|&k| push_layout_item(k, Page::Picture, s, &find, &mut placed))
                         .collect(),
                 })
                 .collect(),
@@ -208,15 +382,37 @@ fn tabs(s: &State) -> Vec<Tab> {
         .map(Item::Opt)
         .collect();
     tabs[0].sections.push(Section { title: "look.section.other", items: other });
-    let mut untested: Vec<Vec<Item>> = vec![Vec::new(); UNTESTED_TABS.len()];
-    for (o, opt) in s.opts.iter().enumerate() {
-        if opt.def.page == Page::Untested {
-            untested[untested_tab(opt.def.key)].push(Item::Opt(o));
-        }
+
+    let untested_start = tabs.len();
+    for (name, sections) in UNTESTED_LAYOUT {
+        tabs.push(Tab {
+            name,
+            sections: sections
+                .iter()
+                .map(|(title, keys)| Section {
+                    title,
+                    items: keys
+                        .iter()
+                        .filter_map(|&k| push_layout_item(k, Page::Untested, s, &find, &mut placed))
+                        .collect(),
+                })
+                .collect(),
+        });
     }
-    for (name, items) in UNTESTED_TABS.iter().zip(untested) {
-        tabs.push(Tab { name, sections: vec![Section { title: "look.section.untested", items }] });
+    // Any future untested options not explicitly named in UNTESTED_LAYOUT.
+    let extra_untested: Vec<Item> = (0..s.opts.len())
+        .filter(|&o| !placed[o] && s.opts[o].def.page == Page::Untested)
+        .map(Item::Opt)
+        .collect();
+    if !extra_untested.is_empty()
+        && let Some(engine_sec) = tabs[untested_start]
+            .sections
+            .iter_mut()
+            .find(|sec| sec.title == "look.section.untested_engine")
+    {
+        engine_sec.items.extend(extra_untested);
     }
+
     for t in &mut tabs {
         t.sections.retain(|s| !s.items.is_empty());
     }
@@ -304,10 +500,16 @@ pub(super) fn act_on(s: &mut State, act: u32) {
     if s.menu.look.ask_reset {
         if act & CONFIRM != 0 {
             for item in &list {
-                if let Item::Opt(o) = *item
-                    && s.opts[o].env.is_none()
-                {
-                    menu::change(s, o, None);
+                match *item {
+                    Item::Opt(o) if s.opts[o].env.is_none() => menu::change(s, o, None),
+                    Item::Text => menu::set_value(s, "text", None),
+                    Item::See => menu::set_see(s, menu::SEE_DEFAULT),
+                    // The preset row is an action and the panel shown is what F9 shows now, not settings.
+                    Item::Start(i) if !super::extra::fixed(i) && !matches!(super::extra::STARTS[i].key, "graphics_preset" | "panel_shown") => {
+                        super::extra::set(s, i, super::extra::default_of(&super::extra::STARTS[i]));
+                    }
+                    Item::KeyboardDriving if mouse::keyboard_driving_wanted() => menu::set_keyboard_driving(s, false),
+                    _ => {}
                 }
             }
             s.menu.look.ask_reset = false;
@@ -411,7 +613,8 @@ pub(super) fn act_on(s: &mut State, act: u32) {
             Some(&Item::Start(i)) => {
                 let n = super::extra::STARTS[i].values.len();
                 let now = super::extra::current(s, i);
-                let to = if act & RESET != 0 { 0 } else if back { (now + n - 1) % n } else { (now + 1) % n };
+                let default = super::extra::default_of(&super::extra::STARTS[i]);
+                let to = if act & RESET != 0 { default } else if back { (now + n - 1) % n } else { (now + 1) % n };
                 super::extra::set(s, i, to);
             }
             Some(Item::See) => {
@@ -759,7 +962,8 @@ fn view(s: &State) -> View {
             let at = super::extra::current(s, i);
             let mut notes = if matches!(
                 o.key,
-                "display_mode"
+                "controls"
+                    | "display_mode"
                     | "graphics_preset"
                     | "ds_trigger_strength"
                     | "ds_lightbar"
@@ -851,7 +1055,7 @@ fn view(s: &State) -> View {
         }
         None => (String::new(), String::new(), Vec::new(), Vec::new()),
     };
-    if tabs[tab].sections.iter().any(|s| s.title == "look.section.untested") {
+    if UNTESTED_LAYOUT.iter().any(|(name, _)| *name == tabs[tab].name) {
         notes.push(format!("\t{}", t("menu.page_about.untested")));
     }
     let foot_note = match &s.menu.note {
@@ -960,6 +1164,190 @@ fn with_size(s: &State, opt: &super::Opt, pick: Option<usize>, text: String) -> 
     }
 }
 
+/// Normalized rectangle inside the painted look picture (`[0..=1]` on both axes).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct HitRect {
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+}
+
+impl HitRect {
+    fn from_px(x0: f32, y0: f32, x1: f32, y1: f32, w: f32, h: f32) -> Self {
+        Self {
+            x0: (x0 / w).clamp(0.0, 1.0),
+            y0: (y0 / h).clamp(0.0, 1.0),
+            x1: (x1 / w).clamp(0.0, 1.0),
+            y1: (y1 / h).clamp(0.0, 1.0),
+        }
+    }
+
+    fn contains(&self, x: f32, y: f32) -> bool {
+        x >= self.x0 && x <= self.x1 && y >= self.y0 && y <= self.y1
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct RowHit {
+    row_index: usize,
+    rect: HitRect,
+    left_arrow: Option<HitRect>,
+    right_arrow: Option<HitRect>,
+    switch: Option<HitRect>,
+}
+
+/// Interactive hit-map built directly from [`paint_with_hits`] coordinates so
+/// mouse hover and clicks stay aligned with the rendered UI across resolutions,
+/// text sizes, languages, and ultrawide aspect-squeeze ratios.
+#[derive(Clone, Debug, Default)]
+struct LookHitMap {
+    ask_reset: bool,
+    reset_yes: Option<HitRect>,
+    reset_no: Option<HitRect>,
+    prev_tab: Option<HitRect>,
+    next_tab: Option<HitRect>,
+    tabs: Vec<(usize, HitRect)>,
+    rows: Vec<RowHit>,
+    options: Vec<(usize, HitRect)>,
+    foot_buttons: Vec<(char, HitRect)>,
+}
+
+static HIT_MAP: Mutex<Option<LookHitMap>> = Mutex::new(None);
+
+pub(super) fn clear_hits() {
+    *HIT_MAP.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+fn map_to_picture(nx: f32, ny: f32) -> Option<(f32, f32)> {
+    if let Some(layout) = larp_gpu::overlay::middle_layout() {
+        let [x0, y0, x1, y1] = layout.rect;
+        let rw = x1 - x0;
+        let rh = y1 - y0;
+        if rw <= 0.0 || rh <= 0.0 || nx < x0 || nx > x1 || ny < y0 || ny > y1 {
+            return None;
+        }
+        return Some(((nx - x0) / rw, (ny - y0) / rh));
+    }
+    if !(0.0..=1.0).contains(&nx) || !(0.0..=1.0).contains(&ny) {
+        return None;
+    }
+    Some((nx, ny))
+}
+
+/// Handles a left mouse click in the new look. Returns `true` if the menu state
+/// changed and should be repainted (while open).
+pub(super) fn on_mouse_click(s: &mut State, nx: f32, ny: f32) -> bool {
+    let Some((px, py)) = map_to_picture(nx, ny) else {
+        return false;
+    };
+    let Some(map) = HIT_MAP.lock().unwrap_or_else(|e| e.into_inner()).clone() else {
+        return false;
+    };
+    s.menu.look.pad = false;
+    if map.ask_reset || s.menu.look.ask_reset {
+        if map.reset_yes.is_some_and(|r| r.contains(px, py)) {
+            act_on(s, CONFIRM);
+            return true;
+        }
+        if map.reset_no.is_some_and(|r| r.contains(px, py)) {
+            act_on(s, BACK);
+            return true;
+        }
+        return false;
+    }
+    if map.prev_tab.is_some_and(|r| r.contains(px, py)) {
+        s.menu.look.choosing = None;
+        act_on(s, PREV_PAGE);
+        return true;
+    }
+    if map.next_tab.is_some_and(|r| r.contains(px, py)) {
+        s.menu.look.choosing = None;
+        act_on(s, NEXT_PAGE);
+        return true;
+    }
+    let tabs_vec = tabs(s);
+    if tabs_vec.is_empty() {
+        return false;
+    }
+    s.menu.look.row.resize(tabs_vec.len(), 0);
+    for &(tab_idx, rect) in &map.tabs {
+        if rect.contains(px, py) && tab_idx < tabs_vec.len() {
+            if s.menu.look.tab != tab_idx || s.menu.look.choosing.is_some() {
+                s.menu.look.tab = tab_idx;
+                s.menu.look.choosing = None;
+                s.menu.note = None;
+                return true;
+            }
+            return false;
+        }
+    }
+    let tab = s.menu.look.tab.min(tabs_vec.len() - 1);
+    let list = rows(&tabs_vec[tab]);
+    let at = s.menu.look.row[tab].min(list.len().saturating_sub(1));
+    for &(opt_idx, rect) in &map.options {
+        if rect.contains(px, py) {
+            if let Some(&item) = list.get(at) {
+                if let Item::Start(i) = item
+                    && super::extra::STARTS[i].key == "graphics_preset"
+                {
+                    s.menu.look.choosing = None;
+                    if opt_idx == 0 {
+                        super::extra::apply_performance_preset(s);
+                    } else {
+                        super::extra::restore_performance_preset(s);
+                    }
+                    return true;
+                }
+                if let Some((count, _)) = values_of(s, &item)
+                    && opt_idx < count
+                {
+                    s.menu.look.choosing = None;
+                    s.menu.note = None;
+                    set_to(s, item, opt_idx);
+                    return true;
+                }
+            }
+            return false;
+        }
+    }
+    for r in &map.rows {
+        if r.rect.contains(px, py) && r.row_index < list.len() {
+            let was_selected = s.menu.look.row[tab] == r.row_index;
+            s.menu.look.row[tab] = r.row_index;
+            s.menu.look.choosing = None;
+            if r.left_arrow.is_some_and(|a| a.contains(px, py)) {
+                act_on(s, LEFT);
+                return true;
+            }
+            if r.right_arrow.is_some_and(|a| a.contains(px, py)) {
+                act_on(s, RIGHT);
+                return true;
+            }
+            if r.switch.is_some_and(|sw| sw.contains(px, py)) || was_selected {
+                act_on(s, CONFIRM);
+                return true;
+            }
+            s.menu.note = None;
+            return true;
+        }
+    }
+    for &(key, rect) in &map.foot_buttons {
+        if rect.contains(px, py) {
+            let act = match key {
+                'Y' => RESET_ALL,
+                'X' => RESET,
+                'T' => NEXT_PAGE,
+                'A' => CONFIRM,
+                _ => BACK,
+            };
+            act_on(s, act);
+            return true;
+        }
+    }
+    false
+}
+
 /// Shows the menu as it stands in the new look, from the next present on.
 /// False if it cannot be (the caller shows the classic panel).
 pub(super) fn show(s: &State) -> bool {
@@ -971,7 +1359,12 @@ pub(super) fn show(s: &State) -> bool {
     if paint(&v, 320, 180).is_none() {
         return false;
     }
-    larp_gpu::overlay::show_painted(Arc::new(move |w, h| paint(&v, w, h)));
+    larp_gpu::overlay::show_painted(Arc::new(move |w, h| {
+        let mut hits = LookHitMap::default();
+        let pic = paint_with_hits(&v, w, h, Some(&mut hits))?;
+        *HIT_MAP.lock().unwrap_or_else(|e| e.into_inner()) = Some(hits);
+        Some(pic)
+    }));
     true
 }
 
@@ -1452,8 +1845,18 @@ fn foot_button(c: &mut Canvas, geo: Geo, right: f32, mid: f32, word: &str, key: 
 
 /// The picture of `v` for an output `w` x `h`.
 fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
+    paint_with_hits(v, w, h, None)
+}
+
+/// The picture of `v` for an output `w` x `h`, optionally populating `hits` with
+/// the exact normalized hit-rectangles of every interactive element drawn.
+fn paint_with_hits(v: &View, w: u32, h: u32, mut hits: Option<&mut LookHitMap>) -> Option<(u32, u32, Vec<[u8; 4]>)> {
     if w < 64 || h < 36 {
         return None;
+    }
+    let (fw_px, fh_px) = (w as f32, h as f32);
+    if let Some(hm) = hits.as_deref_mut() {
+        *hm = LookHitMap { ask_reset: v.ask_reset, ..Default::default() };
     }
     let mut c = Canvas::new(w, h, v.chinese)?;
     let k = (w as f32 / 1920.0).min(h as f32 / 1080.0);
@@ -1530,6 +1933,13 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
         });
         let tw = c.width(name, tab_font);
         c.text(x0 + (widths[i] - tw) / 2.0, tmid, name, tab_font, if active { INK } else { WHITE });
+        if let Some(hm) = hits.as_deref_mut() {
+            let cx0 = x0.max(room0);
+            let cx1 = x1.min(room1);
+            if cx1 > cx0 + geo.s(6.0) {
+                hm.tabs.push((i, HitRect::from_px(cx0, ty0, cx1, ty1, fw_px, fh_px)));
+            }
+        }
     }
     // Past the ends: the ground again; just inside an end with more hidden past it, a fade to it.
     let (hidden_l, hidden_r) = (shift > 0.5, row_len - shift > room + 0.5);
@@ -1560,12 +1970,20 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
         }
     }
     let right_key = (room0 + row_len.min(room) + geo.s(35.0)).min(room1 + geo.s(35.0));
-    for (kname, kx) in [(key_l, geo.x(48.0)), (key_r, right_key)] {
+    for (idx, (kname, kx)) in [(key_l, geo.x(48.0)), (key_r, right_key)].into_iter().enumerate() {
         let kf = (HEAD_FACE, geo.px(19.0), 700);
         let kw = c.width(kname, kf);
         let (bw, bh) = ((kw + geo.s(12.0)).max(geo.s(30.0)), geo.s(22.0));
         c.rect(kx - bw / 2.0, tmid - bh / 2.0, kx + bw / 2.0, tmid + bh / 2.0, WHITE, 1.0, true);
         c.text(kx - kw / 2.0, tmid, kname, kf, INK);
+        if let Some(hm) = hits.as_deref_mut() {
+            let rect = HitRect::from_px(kx - bw / 2.0 - geo.s(4.0), ty0, kx + bw / 2.0 + geo.s(4.0), ty1, fw_px, fh_px);
+            if idx == 0 {
+                hm.prev_tab = Some(rect);
+            } else {
+                hm.next_tab = Some(rect);
+            }
+        }
     }
 
     // The list: rows always 68 high (the list scrolls), a heading 68 high with 30 before it.
@@ -1629,6 +2047,30 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
                 c.text(geo.x(lx0 + 16.0), mid, &label, label_font, ink);
                 let label_end = geo.x(lx0 + 16.0) + c.width(&label, label_font);
                 draw_control(&mut c, geo, *control, value, values, mid, arrow_right, picked, *dim, label_font, label_end, yes_no);
+                if let Some(hm) = hits.as_deref_mut() {
+                    let row_y0 = geo.y(y0 + 2.0);
+                    let row_y1 = geo.y(y1 - 2.0);
+                    let (left_arrow, right_arrow, switch) = match *control {
+                        Control::Switch(_) => (
+                            None,
+                            None,
+                            Some(HitRect::from_px(geo.x(840.0), row_y0, geo.x(lx1), row_y1, fw_px, fh_px)),
+                        ),
+                        Control::Choice if values.len() > 1 => (
+                            Some(HitRect::from_px(geo.x(arrow_right - 54.0), row_y0, geo.x(arrow_right - 18.0), row_y1, fw_px, fh_px)),
+                            Some(HitRect::from_px(geo.x(arrow_right - 18.0), row_y0, geo.x(arrow_right + 22.0), row_y1, fw_px, fh_px)),
+                            None,
+                        ),
+                        Control::Choice => (None, None, None),
+                    };
+                    hm.rows.push(RowHit {
+                        row_index: counter.1 - 1,
+                        rect: HitRect::from_px(geo.x(lx0), row_y0, geo.x(lx1), row_y1, fw_px, fh_px),
+                        left_arrow,
+                        right_arrow,
+                        switch,
+                    });
+                }
             }
         }
     }
@@ -1676,6 +2118,12 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
                 c.rect(geo.x(hx0), geo.y(hy - 19.0), geo.x(hx0 + 6.0), geo.y(hy + 19.0), PINK, 0.9, true);
             }
             c.text(geo.x(hx0 + 26.0), geo.y(hy), o, if *current { help_strong } else { help_font }, if *current { IVORY } else { WHITE });
+            if let Some(hm) = hits.as_deref_mut() {
+                hm.options.push((
+                    n,
+                    HitRect::from_px(geo.x(hx0), geo.y(hy - 19.0), geo.x(hx1), geo.y(hy + 19.0), fw_px, fh_px),
+                ));
+            }
             hy += 38.0;
         }
     }
@@ -1699,9 +2147,17 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
     // The foot: what the menu says, and the buttons.
     let foot_mid = geo.y(1036.0);
     let foot_px = geo.px(30.0);
+    let foot_half_h = geo.s(24.0) * geo.text;
     let mut right = geo.x(1884.0);
     for (word, key) in v.words.buttons.iter().rev() {
+        let btn_right = right;
         right = foot_button(&mut c, geo, right, foot_mid, word, *key, v.pad, foot_px);
+        if let Some(hm) = hits.as_deref_mut() {
+            hm.foot_buttons.push((
+                *key,
+                HitRect::from_px(right - geo.s(6.0), foot_mid - foot_half_h, btn_right + geo.s(6.0), foot_mid + foot_half_h, fw_px, fh_px),
+            ));
+        }
         right -= geo.s(36.0);
     }
     if let Some(note) = &v.foot_note {
@@ -1729,9 +2185,16 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
             ty += 39.0;
         }
         let mut right = geo.x(1884.0);
+        let no_right = right;
         right = foot_button(&mut c, geo, right, foot_mid, &v.words.no, 'B', v.pad, foot_px);
+        let no_left = right;
         right -= geo.s(36.0);
-        foot_button(&mut c, geo, right, foot_mid, &v.words.yes, 'A', v.pad, foot_px);
+        let yes_right = right;
+        let yes_left = foot_button(&mut c, geo, right, foot_mid, &v.words.yes, 'A', v.pad, foot_px);
+        if let Some(hm) = hits.as_deref_mut() {
+            hm.reset_no = Some(HitRect::from_px(no_left - geo.s(6.0), foot_mid - foot_half_h, no_right + geo.s(6.0), foot_mid + foot_half_h, fw_px, fh_px));
+            hm.reset_yes = Some(HitRect::from_px(yes_left - geo.s(6.0), foot_mid - foot_half_h, yes_right + geo.s(6.0), foot_mid + foot_half_h, fw_px, fh_px));
+        }
     }
     Some((w, h, c.finish()))
 }
@@ -1746,8 +2209,141 @@ mod tests {
         assert_eq!(untested_tab("rt_local_shadows"), 1);
         assert_eq!(untested_tab("water_quality"), 3);
         assert_eq!(untested_tab("texture_distance_hd_models"), 2);
-        assert_eq!(untested_tab("object_detail_distance"), 2);
+        assert_eq!(untested_tab("object_detail_distance"), 0);
         assert_eq!(untested_tab("lighting_quality"), 0);
+    }
+
+    fn validate_layout_table(
+        layout_name: &str,
+        layout: &[(&str, &[(&str, &[&str])])],
+        expected_page: Page,
+    ) -> Vec<&'static str> {
+        let mut seen = Vec::new();
+        let mut seen_markers = Vec::new();
+        for (_, sections) in layout {
+            for (_, keys) in *sections {
+                for &k in *keys {
+                    if let Some(start_key) = k.strip_prefix('+') {
+                        assert!(
+                            super::super::extra::start(start_key).is_some(),
+                            "unknown start marker {k} in {layout_name}"
+                        );
+                        assert!(
+                            larp_game::settings::SETTINGS.iter().all(|s| s.key != start_key),
+                            "marker {k} in {layout_name} points to non-marker setting {start_key}"
+                        );
+                        assert!(
+                            !seen_markers.contains(&k),
+                            "marker {k} placed twice in {layout_name}"
+                        );
+                        seen_markers.push(k);
+                        continue;
+                    }
+                    if k.starts_with('*') {
+                        assert!(
+                            star_item(k).is_some(),
+                            "unknown marker {k} in {layout_name}"
+                        );
+                        assert!(
+                            !seen_markers.contains(&k),
+                            "marker {k} placed twice in {layout_name}"
+                        );
+                        seen_markers.push(k);
+                        continue;
+                    }
+                    assert!(!seen.iter().any(|&s| s == k), "setting {k} placed twice in {layout_name}");
+                    let setting = larp_game::settings::SETTINGS
+                        .iter()
+                        .find(|s| s.key == k)
+                        .unwrap_or_else(|| panic!("unknown key {k} in {layout_name}"));
+                    assert_eq!(
+                        setting.page, expected_page,
+                        "key {k} in {layout_name} belongs to {:?}, expected {:?}",
+                        setting.page, expected_page
+                    );
+                    seen.push(setting.key);
+                }
+            }
+        }
+        seen
+    }
+
+    #[test]
+    fn every_tested_key_in_layout_resolves_to_a_picture_setting_or_marker() {
+        validate_layout_table("LAYOUT", LAYOUT, Page::Picture);
+    }
+
+    #[test]
+    fn every_untested_setting_is_explicitly_placed_once_in_untested_layout() {
+        let seen = validate_layout_table("UNTESTED_LAYOUT", UNTESTED_LAYOUT, Page::Untested);
+        for s in larp_game::settings::SETTINGS.iter().filter(|s| s.page == Page::Untested) {
+            assert!(seen.contains(&s.key), "untested setting {} missing from UNTESTED_LAYOUT", s.key);
+        }
+    }
+
+    #[test]
+    fn tabs_place_all_layout_and_untested_items() {
+        let opts = larp_game::settings::SETTINGS
+            .iter()
+            .map(|def| super::super::Opt {
+                def,
+                wanted: None,
+                running: None,
+                queued: None,
+                title: None,
+                env: None,
+            })
+            .collect();
+        let s = State {
+            path: std::path::PathBuf::new(),
+            file: super::super::file::File::parse(""),
+            opts,
+            menu: super::super::menu::Menu::default(),
+            manager: None,
+            live: false,
+            applied: false,
+        };
+        let built = tabs(&s);
+        let placed_opts: usize = built
+            .iter()
+            .flat_map(|t| t.sections.iter())
+            .flat_map(|sec| sec.items.iter())
+            .filter(|item| matches!(item, Item::Opt(_)))
+            .count();
+        assert_eq!(placed_opts, larp_game::settings::SETTINGS.len());
+    }
+
+    #[test]
+    #[should_panic(expected = "unknown key bogus_setting_key in TEST_LAYOUT")]
+    fn layout_validator_rejects_unknown_setting_key() {
+        let bad: &[(&str, &[(&str, &[&str])])] = &[("look.tab.display", &[("look.section.output", &["bogus_setting_key"])])];
+        validate_layout_table("TEST_LAYOUT", bad, Page::Picture);
+    }
+
+    #[test]
+    #[should_panic(expected = "unknown start marker +nonexistent_preset in TEST_LAYOUT")]
+    fn layout_validator_rejects_unknown_plus_marker() {
+        let bad: &[(&str, &[(&str, &[&str])])] = &[("look.tab.quality", &[("look.section.presets", &["+nonexistent_preset"])])];
+        validate_layout_table("TEST_LAYOUT", bad, Page::Untested);
+    }
+
+    #[test]
+    #[should_panic(expected = "unknown start marker +taa in TEST_LAYOUT")]
+    fn layout_validator_rejects_plus_marker_for_non_marker_setting() {
+        let bad: &[(&str, &[(&str, &[&str])])] = &[("look.tab.upscaling", &[("look.section.detail", &["+taa"])])];
+        validate_layout_table("TEST_LAYOUT", bad, Page::Picture);
+    }
+
+    #[test]
+    fn untested_order_follows_cpu_gpu_layout() {
+        assert!(untested_order("object_detail_distance") < untested_order("global_illumination_quality"));
+        assert!(untested_order("global_illumination_quality") < untested_order("bvh_quality"));
+        assert!(untested_order("bvh_quality") < untested_order("directional_shadow_quality"));
+        assert!(untested_order("directional_shadow_quality") < untested_order("texture_streaming_quality"));
+        assert!(untested_order("texture_streaming_quality") < untested_order("texture_distance_all"));
+        assert!(untested_order("texture_distance_all") < untested_order("water_quality"));
+        assert!(untested_order("water_quality") < untested_order("volumetrics_quality"));
+        assert_eq!(untested_order("nonexistent_setting"), usize::MAX);
     }
 
     #[test]
@@ -1762,6 +2358,44 @@ mod tests {
                 .iter()
                 .any(|(_, items)| items.contains(&"*keyboard_driving"))
         );
+    }
+
+    #[test]
+    fn controls_tab_includes_input_mode_and_prompts() {
+        let controls = LAYOUT
+            .iter()
+            .find(|(tab, _)| *tab == "look.tab.controls")
+            .expect("controls tab");
+        assert!(controls.1.iter().any(|(_, items)| items.contains(&"+controls")));
+        assert!(controls.1.iter().any(|(_, items)| items.contains(&"+prompts")));
+    }
+
+    #[test]
+    fn resetting_a_tab_resets_its_menu_rows_too() {
+        let dir = std::env::temp_dir().join(format!("larp-reset-tab-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut s = State {
+            path: dir.join("options.ini"),
+            file: super::super::file::File::parse(""),
+            opts: vec![],
+            menu: Default::default(),
+            manager: None,
+            live: false,
+            applied: false,
+        };
+        menu::set_value(&mut s, "text", Some(TEXTS[1].0));
+        menu::set_see(&mut s, 60);
+        act_on(&mut s, RESET_ALL);
+        act_on(&mut s, CONFIRM);
+        assert_eq!(text_size(&s).0, TEXTS[0].0);
+        assert_eq!(menu::see(&s), menu::SEE_DEFAULT);
+        // A start option whose default is not its first value.
+        s.menu.look.tab = tabs(&s).iter().position(|t| t.name == "look.tab.hud").unwrap();
+        menu::set_value(&mut s, "panel_scale", Some("50"));
+        act_on(&mut s, RESET_ALL);
+        act_on(&mut s, CONFIRM);
+        assert_eq!(menu::value(&s, "panel_scale"), None);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     fn sample(ask_reset: bool) -> View {
@@ -1811,6 +2445,38 @@ mod tests {
         // The background is see-through.
         let (_, _, px) = paint(&sample(false), 1280, 720).unwrap();
         assert!(px.iter().any(|p| p[3] == 204));
+    }
+
+    #[test]
+    fn paint_with_hits_records_tabs_rows_controls_options_footer_and_reset_dialog() {
+        for (w, h) in [(1920, 1080), (3440, 1440)] {
+            let mut hits = LookHitMap::default();
+            let _ = paint_with_hits(&sample(false), w, h, Some(&mut hits)).expect("painted");
+            assert!(!hits.ask_reset);
+            assert!(hits.prev_tab.is_some());
+            assert!(hits.next_tab.is_some());
+            assert!(!hits.tabs.is_empty(), "visible tabs at {w}x{h}");
+            assert_eq!(hits.rows.len(), 2, "two data rows at {w}x{h}");
+            assert_eq!(hits.rows[0].row_index, 0);
+            assert!(hits.rows[0].left_arrow.is_some());
+            assert!(hits.rows[0].right_arrow.is_some());
+            assert!(hits.rows[0].switch.is_none());
+            assert_eq!(hits.rows[1].row_index, 1);
+            assert!(hits.rows[1].switch.is_some());
+            assert_eq!(hits.options.len(), 2);
+            assert_eq!(hits.foot_buttons.len(), 5);
+            // Left and right arrows are horizontally ordered and disjoint.
+            let la = hits.rows[0].left_arrow.unwrap();
+            let ra = hits.rows[0].right_arrow.unwrap();
+            assert!(la.x1 <= ra.x0 + 1e-4);
+
+            let mut reset_hits = LookHitMap::default();
+            let _ = paint_with_hits(&sample(true), w, h, Some(&mut reset_hits)).expect("painted");
+            assert!(reset_hits.ask_reset);
+            let yes = reset_hits.reset_yes.expect("yes button");
+            let no = reset_hits.reset_no.expect("no button");
+            assert!(yes.x1 < no.x0, "YES sits left of NO at {w}x{h}");
+        }
     }
 
     /// A picture of the look in `LARP_MENU_SHOT` (a .ppm file), to compare with Darner's.

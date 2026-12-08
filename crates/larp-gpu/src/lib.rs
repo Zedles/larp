@@ -29,6 +29,7 @@ mod made;
 mod heaps;
 mod sparse;
 pub mod cardmem;
+mod copyslab;
 mod hostmem;
 mod poolheap;
 mod ownedslab;
@@ -54,6 +55,7 @@ pub mod dlssfg;
 /// The programs of the title's depth of field, listed; nothing acts on them yet.
 pub mod dof;
 pub mod mfg;
+mod mip_bias;
 pub mod slfg;
 pub mod ffx;
 pub mod fsr;
@@ -88,6 +90,9 @@ mod halves;
 pub mod hdr;
 pub(crate) mod hudless;
 mod host;
+/// The session's `PowerRequestDisplayRequired` request, kept on for a
+/// running title ([`power::acquire`]).
+pub mod power;
 pub mod nvapi;
 mod indirect;
 pub mod list;
@@ -111,6 +116,7 @@ mod rt;
 mod sampler;
 pub mod shader_cache;
 pub mod shader_replace;
+pub mod shader_warm;
 pub mod sharpen;
 mod memory;
 mod shadow;
@@ -129,6 +135,7 @@ mod texlevels;
 mod tdr;
 mod texture;
 mod titleviews;
+mod vrs;
 pub mod planes;
 mod stall;
 pub mod streamed;
@@ -141,8 +148,8 @@ pub mod wcdemand;
 mod writers;
 
 pub use host::{
-    WindowMessageHandler, alt_enter, dispatch_presenter_message, on_alt_enter, on_every_report,
-    on_failure, on_frame_thread, on_presenter_message, on_report, set_borderless,
+    WindowMessageHandler, alt_enter, dispatch_presenter_message, keep_borderless, on_alt_enter,
+    on_every_report, on_failure, on_frame_thread, on_presenter_message, on_report, set_borderless,
 };
 pub use output_mode::{set_default_present_cap, set_present_size};
 pub use hostmem::title_wc_heap;

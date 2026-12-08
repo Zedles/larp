@@ -138,7 +138,7 @@ The layer's own registers in `space1`, bound only when the translation declares 
 | `t254`, `u253` | title memory by address: the directory of 64 KiB pages and the fault notes (`SLOT_MEMORY`, `SLOT_FAULTS`; `emit/shader.rs`) |
 | `t252` | the lists of host view slots view tables are read through (`SLOT_TABLES`; "Descriptors") |
 | `t248`..`t251` | `RaytracingAccelerationStructure`: the host structure for the program's structure view k (`emit::sites::SLOT_RTAS`) |
-| `u252` | diagnostics builds: the ray-query comparison counters (`emit::sites::SLOT_RT_COUNTS`); a replacement that declares positions: its counters ("Ray tracing") |
+| `u252` | diagnostics builds (`--features diagnostics`, `-DLARP_RT_COUNTS`): the ray-query comparison counters (`emit::sites::SLOT_RT_COUNTS`, compiled out of `rt_count()` in non-diagnostics release builds); a replacement that declares positions: its counters ("Ray tracing") |
 | `u248`..`u251` | a replacement that declares positions: the instance array of the top level at `t<248+k>` (`crate::rt::SLOT_INSTANCES`) |
 | `u254` | a replacement that declares positions: the pool of the triangles' positions (`crate::rt::SLOT_POOL`) |
 
@@ -253,6 +253,11 @@ user 7 group-base                              # Other(260) at user-data dword 7
 strides                                        # t255, with the heap's buffer views made ready
 sampler 0 00000000 00c00000 18500000 00000000  # s0 from the console's four words (hex); `compare` after them
 ```
+
+If a replacement needs only immediate samplers, add `// larp: generate sampler interface` to its HLSL
+instead of adding a handwritten interface. Each `SamplerState` or `SamplerComparisonState` declaration
+must bind a consecutive `s` register in `space0` and list its four console words in a trailing comment.
+The build emits the interface in register order and marks comparison samplers from their declaration type.
 
 The `.views` structure views follow, as for any replacement. Take the indices and samplers from the translation
 of the program changed so that it translates (the "Starting text" of `07c93bfb77fecebb.compute.hlsl` says how); the
