@@ -2127,7 +2127,7 @@ impl Module {
     /// The value instruction `i` is known to have without it, if any: a
     /// constant or an earlier value. May instead give `i` simpler operands
     /// (`changed` says so).
-    fn simplify(&mut self, i: u32, changed: &mut bool) -> Option<V> {
+    fn simplify(&mut self, i: u32, effects: &[Effect], changed: &mut bool) -> Option<V> {
         let ty = self.insts[i as usize].ty;
         match self.insts[i as usize].op {
             Op::Bin(op, a, b) => {
@@ -2260,13 +2260,18 @@ impl Module {
                     return Some(t);
                 }
                 // A bit chosen by a bit: the condition, its opposite, or
-                // an `or` or `and` with it.
+                // an `or` or `and` with it (only when the non-constant arm is
+                // poison-free, since `select` blocks poison while `and`/`or` propagate it).
                 if self.int_bits(ty) == Some(1) {
                     let op = match (self.int_k(t).map(|k| k.1), self.int_k(f).map(|k| k.1)) {
                         (Some(1), Some(0)) => return Some(c),
                         (Some(0), Some(1)) => Some(Op::Bin(Bin::Xor, c, self.bool(true))),
-                        (Some(1), _) => Some(Op::Bin(Bin::Or, c, f)),
-                        (_, Some(0)) => Some(Op::Bin(Bin::And, c, t)),
+                        (Some(1), _) if guarded_facts::is_poison_free_cone(self, effects, f, 8) => {
+                            Some(Op::Bin(Bin::Or, c, f))
+                        }
+                        (_, Some(0)) if guarded_facts::is_poison_free_cone(self, effects, t, 8) => {
+                            Some(Op::Bin(Bin::And, c, t))
+                        }
                         _ => None,
                     };
                     if let Some(op) = op {
@@ -3538,7 +3543,7 @@ impl Module {
                     continue;
                 }
                 if passes & FOLD != 0
-                    && let Some(v) = self.simplify(i, &mut changed)
+                    && let Some(v) = self.simplify(i, effects, &mut changed)
                 {
                     repl[i as usize] = Some(v);
                     changed = true;
@@ -4981,7 +4986,8 @@ mod tests {
             let masked = m.bin(block, Bin::And, a, b);
             let V::Inst(call) = m.call(block, convert, vec![opcode, masked]) else { unreachable!() };
             let mut changed = false;
-            m.simplify(call, &mut changed);
+            let effects = m.effects();
+            m.simplify(call, &effects, &mut changed);
             let Op::Call(_, args) = &m.insts[call as usize].op else { unreachable!() };
             assert_eq!(changed, redundant);
             assert_eq!(args[1], if redundant { input } else { masked });
@@ -11515,7 +11521,8 @@ mod retype_float_phis_tests {
         let consts_before = k2.m.consts.len();
         let mut changed = false;
         let V::Inst(bc_id) = bc_sel else { unreachable!() };
-        assert_eq!(k2.m.simplify(bc_id, &mut changed), None);
+        let effects = k2.m.effects();
+        assert_eq!(k2.m.simplify(bc_id, &effects, &mut changed), None);
         assert!(!changed, "sNaN second arm must not fold");
         assert_eq!(
             k2.m.consts.len(),
