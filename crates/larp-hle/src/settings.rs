@@ -33,7 +33,7 @@ use larp_game::settings::{BLOCK_SIZE, Kind, SETTINGS, Setting, Target, When, siz
 
 pub use menu::{
     BACK, CONFIRM, DOWN, FIRST_PERSON, LEFT, NEXT_PAGE, PREV_PAGE, RESET, RESET_ALL, RIGHT, TOGGLE, UP, from_pad,
-    input_with_state, is_open,
+    input_with_state, is_open, on_mouse_click, on_mouse_right_click, on_mouse_wheel,
 };
 #[cfg(test)]
 pub(crate) use menu::{SWALLOW_MAX, Swallow};

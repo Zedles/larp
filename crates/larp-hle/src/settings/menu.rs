@@ -5,6 +5,7 @@
 //! until everything is let go after it closes, the title is given no pad
 //! or keyboard input. Drawn by `larp_gpu::overlay`.
 
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use larp_game::settings::{Page, Target, When};
@@ -30,6 +31,51 @@ pub const FIRST_PERSON: u32 = 0x200;
 pub const RESET: u32 = 0x400;
 /// Every option of the tab back to its default, asked first (Y on a pad, F).
 pub const RESET_ALL: u32 = 0x800;
+
+/// Queued mouse actions from `WndProc` while the F10 menu is open, drained on
+/// the input poll thread under `settings::state()` so `WndProc` never blocks on
+/// menu locks or GDI repaints. Hover-driven repaints are intentionally avoided
+/// because full-screen GDI repaint of the new look takes ~55-140 ms on 1080p/1440p.
+#[derive(Clone, Copy, Debug)]
+enum MouseEvent {
+    LeftClick(f32, f32),
+    RightClick,
+    Wheel(i16),
+}
+
+static MOUSE_EVENTS: Mutex<Vec<MouseEvent>> = Mutex::new(Vec::new());
+
+/// Queues a left click at normalized window coordinates `[0..=1]` while F10 is open.
+pub fn on_mouse_click(nx: f32, ny: f32) {
+    if nx.is_finite() && ny.is_finite() {
+        let mut q = MOUSE_EVENTS.lock().unwrap_or_else(|e| e.into_inner());
+        if q.len() < 32 {
+            q.push(MouseEvent::LeftClick(nx, ny));
+        }
+    }
+}
+
+/// Queues a right click (`BACK`) while F10 is open.
+pub fn on_mouse_right_click() {
+    let mut q = MOUSE_EVENTS.lock().unwrap_or_else(|e| e.into_inner());
+    if q.len() < 32 {
+        q.push(MouseEvent::RightClick);
+    }
+}
+
+/// Queues a mouse wheel delta (`WHEEL_DELTA = 120` per notch) while F10 is open.
+pub fn on_mouse_wheel(delta: i16) {
+    if delta != 0 {
+        let mut q = MOUSE_EVENTS.lock().unwrap_or_else(|e| e.into_inner());
+        if q.len() < 32 {
+            q.push(MouseEvent::Wheel(delta));
+        }
+    }
+}
+
+fn clear_mouse_queue() {
+    MOUSE_EVENTS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+}
 
 /// Whether the last press came from a pad (the new look shows its buttons).
 pub fn from_pad(pad: bool) {
@@ -178,6 +224,8 @@ pub(super) struct Menu {
     values: Option<std::collections::BTreeMap<String, String>>,
     /// Where the cursor is in the new look.
     pub(super) look: super::look::Place,
+    /// Remainder for high-resolution mouse wheels (`WHEEL_DELTA = 120` per step).
+    wheel_rem: i32,
 }
 
 /// The menu's own file as it stands: read once, then as changed.
@@ -495,6 +543,8 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
             close(s);
         } else {
             s.menu.open = true;
+            s.menu.wheel_rem = 0;
+            clear_mouse_queue();
             super::set_menu_open(true);
             s.menu.swallow = None;
             show(s);
@@ -527,11 +577,152 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
         }
         _ => {}
     }
+    let mut dirty = false;
     if act != 0 {
         act_on(s, act);
-        if s.menu.open {
-            show(s);
+        dirty = true;
+    }
+    if s.menu.open && drain_mouse(s) {
+        dirty = true;
+    }
+    if dirty && s.menu.open {
+        show(s);
+    }
+    true
+}
+
+fn drain_mouse(s: &mut State) -> bool {
+    let mut changed = false;
+    let events: Vec<MouseEvent> = {
+        let mut q = MOUSE_EVENTS.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut *q)
+    };
+    for ev in events {
+        if !s.menu.open {
+            break;
         }
+        match ev {
+            MouseEvent::LeftClick(nx, ny) => {
+                if !classic(s) {
+                    changed |= super::look::on_mouse_click(s, nx, ny);
+                } else {
+                    changed |= classic_mouse_click(s, nx, ny);
+                }
+            }
+            MouseEvent::RightClick => {
+                s.menu.look.pad = false;
+                act_on(s, BACK);
+                changed = true;
+            }
+            MouseEvent::Wheel(delta) => {
+                s.menu.look.pad = false;
+                s.menu.wheel_rem = s.menu.wheel_rem.saturating_add(i32::from(delta));
+                let mut steps = 0i32;
+                while s.menu.wheel_rem >= 120 {
+                    s.menu.wheel_rem -= 120;
+                    steps += 1;
+                }
+                while s.menu.wheel_rem <= -120 {
+                    s.menu.wheel_rem += 120;
+                    steps -= 1;
+                }
+                if steps == 0 && delta != 0 {
+                    // Single small precision-touchpad/smooth-wheel notch: step once on sign.
+                    steps = i32::from(delta.signum());
+                    s.menu.wheel_rem = 0;
+                }
+                let dir = if steps > 0 { UP } else { DOWN };
+                for _ in 0..steps.unsigned_abs().min(5) {
+                    if !s.menu.open {
+                        break;
+                    }
+                    act_on(s, dir);
+                    changed = true;
+                }
+            }
+        }
+    }
+    changed
+}
+
+fn classic_hit_row_col(nx: f32, ny: f32) -> Option<(usize, i32)> {
+    let layout = overlay::middle_layout()?;
+    let grid = layout.grid?;
+    let [x0, y0, x1, y1] = layout.rect;
+    let rw = x1 - x0;
+    let rh = y1 - y0;
+    if rw <= 0.0 || rh <= 0.0 || nx < x0 || nx > x1 || ny < y0 || ny > y1 {
+        return None;
+    }
+    let u = (nx - x0) / rw;
+    let v = (ny - y0) / rh;
+    let row_idx = grid.rows.iter().position(|&(ry0, ry1)| v >= ry0 && v < ry1)?;
+    let col = if grid.col_w_u > 0.0 {
+        ((u - grid.margin_u) / grid.col_w_u).floor() as i32
+    } else {
+        0
+    };
+    Some((row_idx, col))
+}
+
+fn classic_list_len(s: &State, page: usize) -> usize {
+    if page == TAB_CONTROLS {
+        control_rows().len()
+    } else {
+        on_page(s, page).len()
+    }
+}
+
+fn classic_mouse_click(s: &mut State, nx: f32, ny: f32) -> bool {
+    let Some((row_idx, col)) = classic_hit_row_col(nx, ny) else {
+        return false;
+    };
+    // Row 0: title bar tabs (`[Picture] [Controls] [Untested]`).
+    if row_idx == 0 {
+        for (i, (c0, c1)) in classic_tab_columns().into_iter().enumerate() {
+            if col >= i32::from(c0) && col < i32::from(c1) {
+                if s.menu.page != i || s.menu.edit.is_some() {
+                    s.menu.page = i;
+                    s.menu.edit = None;
+                    s.menu.note = None;
+                    return true;
+                }
+                return false;
+            }
+        }
+        return false;
+    }
+    if !(3..3 + VISIBLE).contains(&row_idx) {
+        return false;
+    }
+    let page = s.menu.page;
+    let target = s.menu.top[page] + (row_idx - 3);
+    let len = classic_list_len(s, page);
+    if target >= len {
+        return false;
+    }
+    if s.menu.edit.is_some() {
+        if s.menu.cursor[page] != target {
+            s.menu.edit = None;
+            s.menu.cursor[page] = target;
+            s.menu.note = None;
+            return true;
+        }
+        if col >= i32::from(VALUE_AT) && col < i32::from(VALUE_AT + 3) {
+            act_on(s, LEFT);
+        } else if col >= i32::from(WHEN_AT.saturating_sub(4)) && col < i32::from(WHEN_AT) {
+            act_on(s, RIGHT);
+        } else {
+            act_on(s, CONFIRM);
+        }
+        return true;
+    }
+    let was_selected = s.menu.cursor[page] == target;
+    s.menu.cursor[page] = target;
+    if was_selected || col >= i32::from(VALUE_AT) {
+        act_on(s, CONFIRM);
+    } else {
+        s.menu.note = None;
     }
     true
 }
@@ -539,6 +730,9 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
 pub(super) fn close(s: &mut State) {
     s.menu.open = false;
     s.menu.look.choosing = None;
+    s.menu.wheel_rem = 0;
+    clear_mouse_queue();
+    super::look::clear_hits();
     super::set_menu_open(false);
     s.menu.edit = None;
     s.menu.rebind = None;
@@ -999,18 +1193,34 @@ pub(super) fn setting_about(def: &larp_game::settings::Setting) -> &str {
     larp_core::i18n::lookup(&key).unwrap_or(def.about)
 }
 
-fn title_row(page: usize) -> Row {
-    let mut title = vec![span(1, larp_core::i18n::text("menu.title"), Tone::Heading)];
-    let page_names = [
+fn classic_tab_names() -> [&'static str; PAGE_COUNT] {
+    [
         larp_core::i18n::text("menu.page.picture"),
         larp_core::i18n::lookup("menu.page.controls").unwrap_or("Controls"),
         larp_core::i18n::text("menu.page.untested"),
-    ];
+    ]
+}
+
+fn classic_tab_columns() -> [(u16, u16); PAGE_COUNT] {
+    let page_names = classic_tab_names();
     let tabs_width: u16 = page_names
         .iter()
         .map(|name| larp_core::i18n::display_width(name) as u16 + 4)
         .sum();
     let mut column = (COLUMNS - 2).saturating_sub(tabs_width);
+    let mut cols = [(0u16, 0u16); PAGE_COUNT];
+    for (i, name) in page_names.iter().enumerate() {
+        let width = larp_core::i18n::display_width(name) as u16 + 4;
+        cols[i] = (column, column + width);
+        column += width;
+    }
+    cols
+}
+
+fn title_row(page: usize) -> Row {
+    let mut title = vec![span(1, larp_core::i18n::text("menu.title"), Tone::Heading)];
+    let page_names = classic_tab_names();
+    let cols = classic_tab_columns();
     for (i, name) in page_names.iter().enumerate() {
         let tone = if i == page { Tone::Value } else { Tone::Dim };
         let text = if i == page {
@@ -1018,9 +1228,7 @@ fn title_row(page: usize) -> Row {
         } else {
             format!(" {name} ")
         };
-        let width = larp_core::i18n::display_width(&text) as u16 + 2;
-        title.push(span(column, text, tone));
-        column += width;
+        title.push(span(cols[i].0, text, tone));
     }
     row(Band::Title, title)
 }
@@ -1502,6 +1710,8 @@ mod swallow_tests {
 mod dialog_cap_tests {
     use super::*;
 
+    static STATE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
     fn install(menu: Menu) {
         *super::super::state() = Some(super::super::State {
             path: std::path::PathBuf::new(),
@@ -1525,6 +1735,7 @@ mod dialog_cap_tests {
     /// a new press.
     #[test]
     fn a_key_still_held_when_the_dialog_wait_hits_its_cap_does_not_fire() {
+        let _guard = STATE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         for (action, vks) in [(TOGGLE, &[0x79u8][..]), (CONFIRM, &[0x0Du8][..])] {
             let mut menu = Menu::default();
             let now = Instant::now();
@@ -1540,5 +1751,32 @@ mod dialog_cap_tests {
             assert!(!s.menu.open, "a held key opened the menu: {action:#x}");
             assert!(s.menu.dialog_release.is_none());
         }
+    }
+
+    #[test]
+    fn classic_tab_columns_are_ordered_and_fit_within_panel() {
+        let cols = classic_tab_columns();
+        assert_eq!(cols.len(), PAGE_COUNT);
+        for i in 0..PAGE_COUNT {
+            assert!(cols[i].0 < cols[i].1);
+            assert!(cols[i].1 <= COLUMNS);
+            if i + 1 < PAGE_COUNT {
+                assert!(cols[i].1 <= cols[i + 1].0);
+            }
+        }
+    }
+
+    #[test]
+    fn right_click_closes_open_menu_and_clears_queue() {
+        let _guard = STATE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut menu = Menu::default();
+        menu.open = true;
+        install(menu);
+        super::super::set_menu_open(true);
+        clear_mouse_queue();
+        on_mouse_right_click();
+        assert!(input_with_state(0, 0, &[]));
+        let s = take_state();
+        assert!(!s.menu.open, "right click should close the F10 menu");
     }
 }
